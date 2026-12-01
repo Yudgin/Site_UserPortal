@@ -11,6 +11,7 @@ import axios from 'axios'
 import { verifyFirebaseStaff } from './adminAuth.js'
 import { rateLimit } from './rateLimit.js'
 import { createStaffBotCore, STAFF_ROLES, ROLE_LABELS } from './staffBotCore.js'
+import { agentAllowed } from './staffAgent.js'
 import { nowIso } from './messengerCore.js'
 
 const YES_RE = /^\s*(так|да|ок|ok|окей|yes|підтверджую|подтверждаю|підтвердити|подтвердить|✅)[\s!.]*$/iu
@@ -23,7 +24,8 @@ const TG_MAX = 4000
 const WORD_CONFIRM_MS = 30 * 60 * 1000
 const BUTTON_CONFIRM_MS = 24 * 60 * 60 * 1000
 // Отказы, после которых ту же дію можно повторить позже (оплата идёт, параллельная правка, техошибка).
-const RETRYABLE = (r) => r.code === 'CONFLICT' || (r.code === 'BLOCKED' && r.reason === 'PAYING') || !r.code
+// retryable — агент владельца сам говорит, что повтор той же дії безопасен (ТТН точно не создана, заявка откачена).
+const RETRYABLE = (r) => r.retryable === true || r.code === 'CONFLICT' || (r.code === 'BLOCKED' && r.reason === 'PAYING') || !r.code
 
 const HELP = [
   'Я помічник по заявках на обслуговування. Пишіть звичайною мовою, наприклад:',
@@ -35,6 +37,16 @@ const HELP = [
   'Будь-яку зміну я спочатку покажу і попрошу підтвердити кнопкою (або словом «так»/«ні»).',
   'Команди: /help — підказка, /cancel — скасувати очікувану дію, /me — хто я.',
 ].join('\n')
+
+// Підказка власнику — ще й дії агента (staffAgent.js): нотатка, SMS, ремонт без 1С, зведення по клієнту.
+const HELP_OWNER = [
+  'Лише для власника:',
+  '• «запиши: клієнт просив дзвонити після 18:00» — нотатка про клієнта (у нашій базі, не в 1С)',
+  '• «надішли йому SMS, що посилка вже в Бучі» — текст складу українською і покажу перед відправкою',
+  '• «створи ремонт на Бучу, мала посилка, не працює кермо, 067 123 45 67» — наша заявка і ТТН до сервісу (без 1С)',
+  '• «що по клієнту 067 383 3000» — заявки, нотатки, SMS і ТТН клієнта',
+].join('\n')
+const helpFor = (staff) => (agentAllowed(staff) ? `${HELP}\n\n${HELP_OWNER}` : HELP)
 
 const NOT_LINKED = 'Цей бот — лише для співробітників сервісу RunFerry. Щоб підключитися: увійдіть у портал → «Заявки на обслуговування» → кнопка «Telegram-бот» і відкрийте посилання.'
 
@@ -146,7 +158,8 @@ export function registerStaffBot(app, deps) {
     if (!action) { await send(chatId, 'Ця дія вже виконана, застаріла або неактуальна. Опишіть зміну ще раз — я підготую нову.'); return }
     const r = await core.applyAction(staff, action)
     pushMsg(session, 'assistant', r.text)
-    if (r.ok) session.currentRequestId = action.requestId
+    // Дія без заявки (нотатка/SMS лише за телефоном) не скидає поточну заявку розмови.
+    if (r.ok && action.requestId) session.currentRequestId = action.requestId
     // Повторяемый отказ — возвращаем ту же дію с кнопками (тот же id → тот же clientKey, без дубля).
     const restored = !r.ok && RETRYABLE(r) && await core.restorePending(chatId, action)
     if (restored) session.awaitingActionId = action.id
@@ -176,7 +189,7 @@ export function registerStaffBot(app, deps) {
       const token = text.split(/\s+/)[1]
       const r = await core.consumeLinkToken(token, m.from, chatId)
       if (r.ok) {
-        await send(chatId, `✅ Підключено: ${r.staff.name} (${ROLE_LABELS[r.staff.role] || r.staff.role}).\n\n${HELP}`)
+        await send(chatId, `✅ Підключено: ${r.staff.name} (${ROLE_LABELS[r.staff.role] || r.staff.role}).\n\n${helpFor(r.staff)}`)
       } else {
         const why = r.reason === 'expired' ? 'посилання прострочене (діє 30 хв)' : r.reason === 'used' ? 'посилання вже використане' : r.reason === 'inactive' ? 'профіль співробітника неактивний' : 'посилання недійсне'
         await send(chatId, `⛔ Не вдалося підключити: ${why}. Отримайте нове посилання в порталі (Заявки → «Telegram-бот»).`)
@@ -187,7 +200,7 @@ export function registerStaffBot(app, deps) {
     const staff = await core.resolveStaffByTelegram(m.from.id)
     if (!staff) { await send(chatId, NOT_LINKED); return }
 
-    if (text === '/start' || text === '/help') { await send(chatId, HELP); return }
+    if (text === '/start' || text === '/help') { await send(chatId, helpFor(staff)); return }
     if (text === '/me') { await send(chatId, `${staff.name} — ${ROLE_LABELS[staff.role] || staff.role}${staff.centers.length ? `, центри: ${staff.centers.length}` : ''}`); return }
 
     const session = await core.loadSession(chatId)

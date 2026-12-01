@@ -214,6 +214,26 @@ test('shop: только готовый текст и SMS — без шабло�
   assert.equal(none.sms.length, 0)
 })
 
+// ---------- smsOnly (агент владельца в боте сотрудников): «надішли SMS» — именно SMS ----------
+test('smsOnly: открытый Telegram заявки пропускается — уходит SMS; без флага — как раньше, мессенджер', async () => {
+  const msgs = []
+  const senders = { telegram: async (s, body) => { msgs.push(body); return { ok: true } } }
+  const seed = {
+    'serviceRequests/sr-1': { clientPhone: PHONE, sessionId: 'sess-1' },
+    'chatSessions/sess-1': { channel: 'telegram', messages: [{ role: 'client', at: new Date().toISOString(), text: 'привіт' }] },
+  }
+  const { sms, notifyClient } = stand({ seed, senders })
+  const viaMessenger = await notifyClient({ event: 'custom', serviceRequestId: 'sr-1', text: 'Текст 1', clientKey: 'tg-key-0001' })
+  assert.equal(viaMessenger.channel, 'telegram')
+  assert.deepEqual([msgs.length, sms.length], [1, 0])
+  const viaSms = await notifyClient({ event: 'custom', serviceRequestId: 'sr-1', text: 'Текст 2', clientKey: 'tg-key-0002', smsOnly: true })
+  assert.equal(viaSms.channel, 'sms')
+  assert.equal(viaSms.status, 'sent')
+  assert.equal(viaSms.id, 'ntf-sr-1-custom-tg-key-0002')
+  assert.equal(msgs.length, 1, 'мессенджер не трогали')
+  assert.deepEqual(sms, [{ to: PHONE, text: 'Текст 2' }])
+})
+
 // ---------- /api/notify: снаружи событие недоступно ----------
 const STAFF = {
   owner: { uid: 'u-owner', email: 'o@x', role: 'owner', centers: [] },
