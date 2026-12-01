@@ -14,7 +14,7 @@ import { readWavInfo, isTelephonyWav } from './tts.mjs'
 import { summary, newModesLine, greetingLine } from './gateway.mjs'
 import { buildAiCallDoc, buildAiCallEvent, aiTalked, makeAiCallStore } from './aicalls.mjs'
 import { saveAiTranscript, updateAiTranscript, pruneGatewayData } from './storage.mjs'
-import { toolConfig, agentBody } from './ai-setup-elevenlabs.mjs'
+import { toolConfig, agentBody, resolveRealtime } from './ai-setup-elevenlabs.mjs'
 
 test('робочий час: пн–пт 9–18 за Києвом, кілька проміжків, помилки розбору, текст для моделі', () => {
   const h = parseHours('mon-fri 09:00-18:00')
@@ -174,6 +174,8 @@ test('ElevenLabs: інструменти — client, з відповіддю л�
   const c = a.conversation_config
   assert.equal(c.asr.user_input_audio_format, 'pcm_8000')
   assert.equal(c.asr.provider, 'scribe_v3_live')
+  assert.equal(c.realtime_model, null)
+  assert.equal(agentBody({ llm: 'claude-sonnet-5-5', voiceId: 'v', toolIds: [], retentionDays: 30, realtimeModel: 'eleven_realtime_v1_max' }).conversation_config.realtime_model, 'eleven_realtime_v1_max')
   assert.equal(c.agent.prompt.reasoning_effort, 'none')
   assert.equal(agentBody({ llm: 'claude-opus-5-5', voiceId: 'v', toolIds: [], retentionDays: 30 }).conversation_config.agent.prompt.reasoning_effort, 'low')
   assert.equal(c.tts.agent_output_audio_format, 'pcm_8000')
@@ -558,4 +560,12 @@ test('VG_GREETING: config — типово disclose, brand (регістр і п
   assert.match(greetingLine(loadConfig({ VG_GREETING: 'brand' })), /не действует/)
   assert.equal(greetingLine(loadConfig({ VG_ANSWER_MODE: 'ai' })), null, 'типово рядка немає — банер як і був')
   assert.match(newModesLine(loadConfig({ VG_ANSWER_MODE: 'ai' }), { aiReady: true }), /вступление нет/)
+})
+
+test('ElevenLabs: --realtime — модель «мова в мову» або off; без прапорця — як збережено', () => {
+  assert.equal(resolveRealtime(null, null), null)
+  assert.equal(resolveRealtime(null, { realtimeModel: 'eleven_realtime_v1_max' }), 'eleven_realtime_v1_max')
+  assert.equal(resolveRealtime('off', { realtimeModel: 'eleven_realtime_v1_max' }), null)
+  assert.equal(resolveRealtime('ELEVEN_REALTIME_V1_MINI', null), 'eleven_realtime_v1_mini')
+  assert.throws(() => resolveRealtime('gpt-realtime', null), /--realtime/)
 })

@@ -9,7 +9,9 @@
 //   node voice-gateway/brain/ai-setup-elevenlabs.mjs --apply    — створити (або оновити) інструменти й агента;
 //                                                                 agent_id і id інструментів — у <data>/ai-elevenlabs.json
 //   node voice-gateway/brain/ai-setup-elevenlabs.mjs --show     — прочитати агента (перевірити налаштування)
-// Прапорці: --llm <id> (типово VG_AI_EL_LLM або claude-sonnet-5-5), --retention-days N (30), --voice <id>.
+// Прапорці: --llm <id> (типово VG_AI_EL_LLM або claude-sonnet-5-5), --retention-days N (30), --voice <id>,
+//   --realtime eleven_realtime_v1_max|eleven_realtime_v1_mini|off (типово VG_AI_EL_REALTIME, інакше — як збережено в
+//   ai-elevenlabs.json, інакше off): модель ElevenLabs «мова в мову» замість ланцюжка ASR → LLM → TTS (realtime_model).
 // Створення агента нічого не коштує; розмови витрачають хвилини тарифу ElevenLabs Agents. Запускати — з дозволу власника.
 import fs from 'node:fs'
 import path from 'node:path'
@@ -54,11 +56,21 @@ export function toolConfig(t) {
   }
 }
 
+// Eleven Realtime v1 (2026-10-20) — conversation_config.realtime_model агента; off/порожньо — звичайний ланцюжок з LLM
+export const REALTIME_MODELS = ['eleven_realtime_v1_max', 'eleven_realtime_v1_mini']
+export function resolveRealtime(value, saved) {
+  if (value == null || value === '') return saved?.realtimeModel || null
+  const v = String(value).trim().toLowerCase()
+  if (v === 'off' || v === 'none' || v === '0') return null
+  if (!REALTIME_MODELS.includes(v)) throw new Error(`--realtime: ${value} — очікую ${REALTIME_MODELS.join(' | ')} | off`)
+  return v
+}
+
 // reasoning_effort ElevenLabs: Sonnet/Haiku — 'none'; у Claude Opus роздуми не вимикаються — 'low'
 export const reasoningEffortFor = (llm) => (/^claude-opus/.test(String(llm || '')) ? 'low' : 'none')
 
 // concurrencyLimit — як VG_MAX_CALLS (config.maxCalls, 2): кожен дзвінок тримає не більше однієї розмови ШІ
-export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit = 2 }) {
+export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit = 2, realtimeModel = null }) {
   return {
     name: NAME,
     conversation_config: {
@@ -80,6 +92,8 @@ export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLim
       asr: { provider: 'scribe_v3_live', quality: 'high', user_input_audio_format: FORMAT, keywords: ['Runferry', 'кораблик', 'прикормочний', 'ехолот', 'пульт'] },
       tts: { model_id: 'eleven_v4_turbo', voice_id: voiceId, agent_output_audio_format: FORMAT, stability: 0.5, speed: 1.0, similarity_boost: 0.8 },
       turn: { turn_timeout: 7, turn_eagerness: 'normal', silence_end_call_timeout: -1 },
+      // null — звичайний ланцюжок (asr → llm → tts вище); інакше ElevenLabs веде розмову своєю моделлю «мова в мову»
+      realtime_model: realtimeModel || null,
       conversation: {
         max_duration_seconds: 360,
         // ClientEvent; tentative_user_transcript — проміжне розпізнавання: довга репліка клієнта = активність (user_activity),
@@ -118,13 +132,14 @@ async function main() {
   const file = path.join(config.dataDir, 'ai-elevenlabs.json')
   let saved = null
   try { saved = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { /* ще не створено */ }
+  const realtimeModel = resolveRealtime(arg('--realtime', process.env.VG_AI_EL_REALTIME ?? null), saved)
   const tools = toolsFor({ resend: !!config.aiResendUrl }).map(toolConfig)
 
   if (!has('--apply') && !has('--show')) {
     process.stdout.write(`План (нічого не змінюю; створити — з --apply):\n`)
-    process.stdout.write(`  ${saved?.agentId ? `оновити агента ${saved.agentId}` : 'створити агента'} «${NAME}», LLM ${llm}, голос ${voiceId}, ${FORMAT}, uk, retention_days ${retentionDays}, одночасно ${concurrencyLimit}, без черги\n`)
+    process.stdout.write(`  ${saved?.agentId ? `оновити агента ${saved.agentId}` : 'створити агента'} «${NAME}», LLM ${llm}, realtime ${realtimeModel || 'off'}, голос ${voiceId}, ${FORMAT}, uk, retention_days ${retentionDays}, одночасно ${concurrencyLimit}, без черги\n`)
     process.stdout.write(`  інструменти: ${tools.map((t) => `${t.tool_config.name}${t.tool_config.expects_response ? '' : ' (без відповіді, після фрази)'}`).join(', ')}\n`)
-    process.stdout.write(`  файл: ${file}\n\n${JSON.stringify(agentBody({ llm, voiceId, toolIds: ['<id…>'], retentionDays, concurrencyLimit }), null, 2)}\n`)
+    process.stdout.write(`  файл: ${file}\n\n${JSON.stringify(agentBody({ llm, voiceId, toolIds: ['<id…>'], retentionDays, concurrencyLimit, realtimeModel }), null, 2)}\n`)
     return
   }
 
@@ -159,14 +174,14 @@ async function main() {
     toolIds.push(res.id || old)
     process.stdout.write(`інструмент ${t.tool_config.name}: ${res.id || old}\n`)
   }
-  const body = agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit })
+  const body = agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit, realtimeModel })
   let agentId = saved?.agentId || null
   if (agentId) await api('PATCH', `/v1/convai/agents/${agentId}`, body)
   else agentId = (await api('POST', '/v1/convai/agents/create', body)).agent_id
   ensurePrivateDir(config.dataDir)
   // toolIdsOverride: агента оновлено з дозволом переозначати tool_ids — лише тоді шлюз може звужувати набір інструментів
   // на дзвінок (makeElevenLabsProvider toolIds); файл старого формату без нього — переозначення ElevenLabs відхилить
-  const out = { agentId, llm, voiceId, format: FORMAT, toolIds: Object.fromEntries(tools.map((t, i) => [t.tool_config.name, toolIds[i]])), toolIdsOverride: true, updatedAt: new Date().toISOString() }
+  const out = { agentId, llm, realtimeModel, voiceId, format: FORMAT, toolIds: Object.fromEntries(tools.map((t, i) => [t.tool_config.name, toolIds[i]])), toolIdsOverride: true, updatedAt: new Date().toISOString() }
   fs.writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`, { mode: FILE_MODE })
   process.stdout.write(`агент ${agentId} готовий; записано ${file}\n`)
 }
