@@ -126,6 +126,10 @@ export function parseBreaker(v) {
 }
 
 export const NO_ANSWER_MODES = ['busy', 'fallback', 'voicemail', 'ai']
+// З чого починається розмова з ШІ (VG_GREETING): disclose — як і було (80 з оголошенням про запис, перша фраза ШІ каже, що
+// це віртуальний помічник / штучний інтелект); brand — рішення власника 2026-12-01: вступу 80 немає, ШІ починає з «Вас вітає
+// компанія Runferry!», про запис і ШІ сам не каже (на пряме питання — чесно, aiprompt.mjs)
+export const GREETING_MODES = ['disclose', 'brand']
 
 // Обговорення (route.mjs): звідки воно і які види бувають
 export const DS_SOURCES = ['off', 'test', 'calls', 'field', 'auto']
@@ -195,6 +199,7 @@ export function loadConfig(env = process.env) {
   const managerUri = extUri(env.VG_MANAGER || '907', sipServer)
   const noAnswer = String(env.VG_NO_ANSWER_MODE || '').trim().toLowerCase()
   const dsSource = String(env.VG_DS_SOURCE || '').trim().toLowerCase()
+  const greeting = String(env.VG_GREETING || '').trim().toLowerCase()
   const dsTest = parseDsTest(env.VG_DS_TEST)
   const dsStaff = parseDsStaff(env.VG_DS_STAFF)
   return {
@@ -341,6 +346,10 @@ export function loadConfig(env = process.env) {
     //   немає — без вступу), пошук клієнта під нього, перша фраза ШІ за даними; перезвін на старті не ставиться. Потрібен
     //   агент (без нього — попередження і старий режим). Неробочий час — як і раніше (after_hours).
     answerMode: String(env.VG_ANSWER_MODE || '').trim().toLowerCase() === 'ai' ? 'ai' : 'manager',
+    // Початок розмови з ШІ (лише режими ai): disclose (типово) — 80 і розкриття ШІ в першій фразі, як і було; brand — без 80,
+    // ШІ починає з «Вас вітає компанія Runferry!», блокування «до кінця 80» не діють. Інше значення — disclose (шлюз попередить)
+    greetingMode: greeting === 'brand' ? 'brand' : 'disclose',
+    greetingModeBad: !!greeting && !GREETING_MODES.includes(greeting),
     // Скільки чекати пошук клієнта після кінця вступу (без вступу — AI_INFO_WAIT_MS від відповіді); не встиг — «даних немає»
     routeDecideGraceMs: num(env.VG_ROUTE_DECIDE_GRACE_MS, 1000),
     // Перевід на прохання клієнта в режимі ai: ask — правила 20/21 (відкрита заявка — спершу раз «сторінка заявки»,

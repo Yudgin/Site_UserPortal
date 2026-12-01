@@ -16,7 +16,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createDispatcher, makeBreaker } from './flow.mjs'
 import { makeCallbackStore } from './callbacks.mjs'
-import { firstMessageFor, buildInstructions, CALLBACK_PROMISE, TERMS_REQUIRED } from './aiprompt.mjs'
+import { firstMessageFor, buildInstructions, CALLBACK_PROMISE, TERMS_REQUIRED, HONEST_AI_RULE } from './aiprompt.mjs'
 import { parseHours } from './hours.mjs'
 import { buildCard } from './card.mjs'
 import { makeStaffState } from './staffstate.mjs'
@@ -2429,4 +2429,204 @@ test('B1: початок fallback-аудіо не підтверджує ого�
   assert.equal(s.stopped, null, 'вхідний менеджер не перериває незавершене оголошення')
   assert.equal(live.sent('bridge').length, 0)
   assert.equal(live.sent('xfer_replaces').length, 0)
+})
+
+// ---------- VG_GREETING=brand (рішення власника 2026-12-01): без 80, ШІ починає з «Вас вітає компанія Runferry!» ----------
+// Вступ 80 не грає навіть із WAV, і жодне блокування «до кінця 80» не діє: перевід, приєднання, 82 з набором, запобіжник,
+// ніч, обговорення — як звичайно. Типово (без greetingMode) — усе як вище.
+
+const BRAND = { answerMode: 'ai', greetingMode: 'brand', prompts: { ...PROMPTS, intro: '/p/intro.wav', introShort: '/p/intro-s.wav', aiDown: '/p/ai-down.wav' } }
+const NO_DISCLOSURE = /[Вв]іртуальн|[Шш]тучн|ШІ|записуємо|записується|[Лл]юдин|Вам відповідає/
+
+test('VG_GREETING=brand: 80 не грає навіть із WAV → ШІ first одразу після пошуку: «Вас вітає компанія Runferry! Чим можу допомогти?», правило чесної відповіді; з\'єднати можна з першої сесії → картка → «1» → REFER → connected; у журналі greeting brand, intro_failed немає', async () => {
+  const h = harness({ config: BRAND })
+  await answered(h)
+  assert.equal(h.sent('play').length, 0, '80 не грає, привітання 04 і утримання теж')
+  const s = h.ai.sessions[0]
+  assert.ok(s, 'ШІ — одразу після пошуку клієнта')
+  assert.deepEqual([s.opts.kind, s.opts.variant, s.opts.intro, s.opts.greeting, s.opts.transferAllowed, s.opts.announced, s.opts.category], ['first', 'request', false, 'brand', true, false, 'openRequest'])
+  assert.equal(firstMessageFor(s.opts), 'Вас вітає компанія Runferry! Чим можу допомогти?')
+  const ins = buildInstructions(s.opts)
+  assert.ok(ins.includes(HONEST_AI_RULE))
+  assert.doesNotMatch(ins, /уже почув на початку дзвінка/)
+  s.speak()
+  assert.deepEqual(await s.tool('transfer_to_manager', { reason: 'хоче поговорити з менеджером' }), { ok: true })
+  s.end({ reason: 'tool', action: 'transfer' })
+  assert.deepEqual(h.sent('dial'), [{ cmd: 'dial', ref: 'mgr-1-1', uri: MGR }])
+  await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+  await h.ev({ ev: 'state', call: 2, state: 'EARLY', code: 180 })
+  await h.ev({ ev: 'state', call: 2, state: 'CONFIRMED', code: 200 })
+  await h.ev({ ev: 'media', call: 2, active: true })
+  await h.clock.flush()
+  await h.ev({ ev: 'play_done', call: 2, tag: 'card' })
+  await h.clock.advance(700)
+  await h.ev({ ev: 'dtmf', call: 2, digit: '1', method: 'rfc2833' })
+  assert.deepEqual(h.cmds.at(-1), { cmd: 'xfer_replaces', call: 1, dest: 2 })
+  await h.ev({ ev: 'xfer', call: 1, code: 200, final: true })
+  await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+  await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 200 })
+  const e = h.journal[0]
+  assert.deepEqual([e.outcome, e.greeting, e.route.branch, e.route.variant, e.ai.transfers], ['connected', 'brand', 'ai_first', 'request', 1])
+  assert.notEqual(e.reason, 'recording_notice_missing')
+  assert.equal(e.t.intro, undefined)
+  assert.equal(h.sent('play').filter((c) => c.tag === 'intro').length, 0)
+  // типово (без greetingMode) — 80, ключа greeting немає ні в сесії, ні в журналі
+  const d = harness({ config: FIRST })
+  await answered(d)
+  assert.equal(d.sent('play')[0].tag, 'intro')
+  await d.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+  assert.equal('greeting' in d.ai.sessions[0].opts, false)
+  assert.match(firstMessageFor(d.ai.sessions[0].opts), /штучний інтелект/)
+  d.ai.sessions[0].end({ reason: 'tool', action: 'end' })
+  assert.equal('greeting' in d.journal[0], false)
+})
+
+test('VG_GREETING=brand: без 80 немає intro_failed — ШІ не стартував → 82 → набір оператора → «1» → connected; фабрики ШІ немає → classic/no_ai, 82 і набір; ШІ впав посеред розмови → 82 і набір; запобіжник → 82 і набір без 80', async () => {
+  {
+    const h = harness({ config: BRAND, ai: fakeAi({ startFails: true }) })
+    await answered(h)
+    assert.deepEqual(h.sent('play'), [{ cmd: 'play', call: 1, file: '/p/ai-down.wav', loop: false, tag: 'aiDown' }])
+    assert.deepEqual(h.sent('dial'), [{ cmd: 'dial', ref: 'mgr-1-1', uri: MGR }])
+    await h.ev({ ev: 'play_done', call: 1, tag: 'aiDown' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'CONFIRMED', code: 200 })
+    await h.ev({ ev: 'media', call: 2, active: true })
+    await h.clock.flush()
+    await h.ev({ ev: 'play_done', call: 2, tag: 'card' })
+    await h.clock.advance(700)
+    await h.ev({ ev: 'dtmf', call: 2, digit: '1', method: 'rfc2833' })
+    await h.ev({ ev: 'xfer', call: 1, code: 200, final: true })
+    await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 200 })
+    const e = h.journal[0]
+    assert.deepEqual([e.outcome, e.ai.error, e.greeting], ['connected', 'ai_start', 'brand'])
+    assert.notEqual(e.reason, 'recording_notice_missing')
+  }
+  {
+    const h = harness({ config: BRAND, ai: null })
+    await answered(h)
+    assert.deepEqual(h.sent('play').map((c) => c.tag), ['aiDown'], 'ні 04, ні 80 — одразу 82')
+    assert.equal(h.sent('dial').length, 1)
+    h.d.abortAll('shutdown')
+    const e = h.journal[0]
+    assert.notEqual(e.outcome, 'intro_failed')
+    assert.deepEqual([e.route.branch, e.route.why], ['classic', 'no_ai'])
+    assert.equal(e.greeting, 'brand')
+  }
+  {
+    const h = harness({ config: BRAND })
+    await answered(h)
+    const s = h.ai.sessions[0]
+    s.speak()
+    s.end({ reason: 'ai_error' })
+    await h.clock.advance(500)
+    assert.deepEqual(h.sent('play').at(-1), { cmd: 'play', call: 1, file: '/p/ai-down.wav', loop: false, tag: 'aiDown' })
+    assert.deepEqual(h.sent('dial'), [{ cmd: 'dial', ref: 'mgr-1-1', uri: MGR }])
+    h.d.abortAll('shutdown')
+    assert.notEqual(h.journal[0].outcome, 'intro_failed')
+  }
+  {
+    const h = harness({ config: { ...BRAND, aiBreaker: { fails: 1, windowMs: 600000, offMs: 1800000 } }, ai: fakeAi({ startFails: true }) })
+    await answered(h) // збій ШІ відкриває запобіжник
+    await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+    assert.equal(h.d.breaker.open, true)
+    await h.ev({ ...INCOMING, call: 11 })
+    await h.ev({ ev: 'media', call: 11, active: true })
+    await h.ev({ ev: 'state', call: 11, state: 'CONFIRMED', code: 200 })
+    assert.deepEqual(onA(h, 11).map((c) => c.tag), ['aiDown'], 'без 80 — одразу 82')
+    assert.equal(h.sent('dial').at(-1).ref, 'mgr-11-1')
+    await h.ev({ ev: 'state', call: 11, state: 'DISCONNECTED', code: 200 })
+    assert.deepEqual([h.journal[1].route.branch, h.journal[1].route.why, h.journal[1].outcome], ['classic', 'breaker', 'client_hangup'])
+  }
+})
+
+test('VG_GREETING=brand: менеджер, що передзвонив, приєднується до клієнта з ШІ без 80 (bridged_join); уночі — ШІ after_hours з «Вас вітає компанія Runferry! Зараз неробочий час…», з\'єднати не можна', async () => {
+  {
+    const h = harness({ config: { ...BRAND, joinOnCallback: true, prompts: { ...BRAND.prompts, ...JOIN_PROMPTS } } })
+    await answered(h)
+    const s = h.ai.sessions[0]
+    s.speak()
+    await s.tool('save_question_for_manager', { question: 'Коли буде готовий ремонт?', topic: 'repair', callback: true })
+    await h.ev(MGR_IN)
+    assert.equal(s.stopped, 'joined', 'без 80 приєднання не заблоковане')
+    await joinLegUp(h)
+    await h.ev({ ev: 'play_done', call: 10, tag: 'mgrJoin' })
+    await h.ev({ ev: 'play_done', call: 1, tag: 'join' })
+    await h.ev({ ev: 'play_done', call: 10, tag: 'mgrJoinQ' })
+    assert.deepEqual(h.cmds.at(-1), { cmd: 'bridge', a: 1, b: 10 })
+    await h.ev({ ev: 'state', call: 10, state: 'DISCONNECTED', code: 200 })
+    const [e] = byKind(h, 'client')
+    assert.deepEqual([e.outcome, e.greeting, e.join.fromPhase], ['bridged_join', 'brand', 'ai'])
+    assert.equal(byKind(h, 'callback')[0].greeting, undefined, 'рядок менеджера — без greeting')
+  }
+  {
+    const h = harness({ start: NIGHT, config: BRAND })
+    await answered(h)
+    assert.equal(h.sent('play').length, 0, 'уночі теж без 80')
+    const s = h.ai.sessions[0]
+    assert.deepEqual([s.opts.kind, s.opts.greeting, s.opts.transferAllowed], ['after_hours', 'brand', false])
+    const fm = firstMessageFor(s.opts)
+    assert.match(fm, /^Вас вітає компанія Runferry! Зараз неробочий час: ми працюємо з понеділка до п’ятниці/)
+    assert.match(fm, /За вашим номером є відкрита заявка/)
+    assert.doesNotMatch(fm, NO_DISCLOSURE)
+    assert.equal(h.callbacks.listPending('907').length, 1, 'нічний перезвін — як і раніше')
+    assert.equal((await s.tool('transfer_to_manager', {})).ok, false)
+    s.end({ reason: 'tool', action: 'end' })
+    assert.deepEqual([h.journal[0].route.branch, h.journal[0].greeting], ['after_hours', 'brand'])
+  }
+})
+
+test('VG_GREETING=brand + обговорення: без 80 одразу 13 і набір ведучого (не recording_notice_missing); ведучий не взяв → 16 → ШІ discussion_failed без привітання й розкриття ШІ; pending_call → ШІ discussion_unavailable з «Вас вітає компанія Runferry!»', async () => {
+  {
+    const h = harness({ config: dsCfg('talked', { greetingMode: 'brand' }) })
+    await answered(h)
+    assert.deepEqual(onA(h)[0], { cmd: 'play', call: 1, file: '/p/13s.wav', loop: false, tag: 'ds' }, 'перша фраза — 13, без 80')
+    assert.deepEqual(h.sent('dial')[0], { cmd: 'dial', ref: 'mgr-1-1', uri: LEAD_URI })
+    await h.ev({ ev: 'play_done', call: 1, tag: 'ds' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'EARLY', code: 180 })
+    await h.clock.advance(20000)
+    assert.equal(onA(h).at(-1).tag, 'dsFailed')
+    await h.ev({ ev: 'play_done', call: 1, tag: 'dsFailed' })
+    const s = h.ai.sessions[0]
+    assert.deepEqual([s.opts.kind, s.opts.greeting], ['discussion_failed', 'brand'])
+    assert.equal(firstMessageFor(s.opts), `Вам передзвонять — що передати менеджеру? ${CALLBACK_PROMISE}`)
+    s.end({ reason: 'tool', action: 'end' })
+    const e = h.journal[0]
+    assert.deepEqual([e.route.branch, e.greeting, e.ds.result.miss], ['discussion', 'brand', true])
+  }
+  {
+    const h = harness({ config: dsCfg('pending', { greetingMode: 'brand' }) })
+    await answered(h)
+    assert.equal(h.sent('play').length, 0)
+    const s = h.ai.sessions[0]
+    assert.deepEqual([s.opts.kind, s.opts.greeting], ['discussion_unavailable', 'brand'])
+    const fm = firstMessageFor(s.opts)
+    assert.match(fm, /^Вас вітає компанія Runferry! З’єднати з менеджером зараз не вийде\./)
+    assert.doesNotMatch(fm, NO_DISCLOSURE)
+    h.d.abortAll('shutdown')
+    assert.equal(h.journal[0].route.why, 'pending_call')
+  }
+})
+
+test('VG_GREETING=brand у старому режимі (VG_NO_ANSWER_MODE=ai): після 04 і невдалого набору ШІ без «віртуальний помічник» і без привітання; уночі — «Вас вітає компанія Runferry! Зараз неробочий час…»; правило чесної відповіді в інструкціях', async () => {
+  const h = harness({ config: { greetingMode: 'brand' } })
+  const s = await toAi(h)
+  assert.equal(s.opts.greeting, 'brand')
+  assert.equal(firstMessageFor(s.opts), `З’єднати не вдалося — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
+  assert.ok(buildInstructions(s.opts).includes(HONEST_AI_RULE))
+  s.end({ reason: 'tool', action: 'end' })
+  assert.equal(h.journal[0].greeting, 'brand')
+  assert.equal(h.journal[0].route, undefined, 'старий режим — без route')
+  const n = harness({ start: NIGHT, config: { greetingMode: 'brand' } })
+  await answered(n)
+  await n.clock.advance(2000)
+  const fm = firstMessageFor(n.ai.sessions[0].opts)
+  assert.match(fm, /^Вас вітає компанія Runferry! Зараз неробочий час/)
+  assert.doesNotMatch(fm, NO_DISCLOSURE)
+  // режим ai вимкнено — прапорець ні на що не впливає (і в журнал не пишеться)
+  const off = harness({ config: { noAnswerMode: 'busy', greetingMode: 'brand' } })
+  await answered(off)
+  await off.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+  assert.equal('greeting' in off.journal[0], false)
 })

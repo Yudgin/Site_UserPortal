@@ -7,11 +7,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseHours, inHours, hoursText } from './hours.mjs'
-import { buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor } from './aiprompt.mjs'
+import { buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor, BRAND_TEXTS, HONEST_AI_RULE, RECORDING_NOTE_BRAND, TRANSFER_FAILED_JOIN, CALLBACK_SAVE_FAILED } from './aiprompt.mjs'
 import { loadConfig, parseBreaker, CLIENT_TRIAL_TEXTS, JOIN_PROMPT_TEXTS } from './config.mjs'
 import { ringbackWav, ensureRingback } from './storage.mjs'
 import { readWavInfo, isTelephonyWav } from './tts.mjs'
-import { summary, newModesLine } from './gateway.mjs'
+import { summary, newModesLine, greetingLine } from './gateway.mjs'
 import { buildAiCallDoc, buildAiCallEvent, aiTalked, makeAiCallStore } from './aicalls.mjs'
 import { saveAiTranscript, updateAiTranscript, pruneGatewayData } from './storage.mjs'
 import { toolConfig, agentBody } from './ai-setup-elevenlabs.mjs'
@@ -453,4 +453,106 @@ test('C4/C5: угода перед питанням про відкриту за
   assert.equal(toolsFor({ resend: true }).some((t) => t.name === 'resend_request_link'), true)
   assert.match(buildInstructions({ resendAllowed: true }), /Доставку не обіцяй/)
   assert.match(buildInstructions({ resendAllowed: false }), /менеджер надішле посилання на сторінку заявки/)
+})
+
+// ---------- VG_GREETING=brand (рішення власника 2026-12-01): «Вас вітає компанія Runferry!», без запису й розкриття ШІ ----------
+
+const BRAND_HELLO = 'Вас вітає компанія Runferry!'
+// розкриття ШІ, запис розмови, «людина» — у першій фразі режиму brand не має бути нічого з цього (регістр важливий: «пишіть» ≠ «ШІ»)
+const DISCLOSURE = /[Вв]іртуальн|[Шш]тучн|ШІ|записуємо|записується|[Лл]юдин|Вам відповідає|Тепер із вами говорить/
+const tailOf = (t) => speakable(t.slice(t.indexOf('‖') + 1))
+
+test('VG_GREETING=brand: перша фраза — удень дослівно «Вас вітає компанія Runferry! Чим можу допомогти?», уночі привітання + фраза про неробочий час; після невдалого набору, 16 і в повторній сесії — нейтрально без привітання; ні запису, ні «віртуальний помічник / штучний інтелект», людиною не називається', () => {
+  // удень «ШІ одразу»: AI-FIRST-REQUEST / -GENERAL / -NODATA і запасне привітання — один текст власника, повний і короткий
+  for (const variant of ['request', 'general', 'nodata']) for (const intro of [true, false]) for (const afterHours of [false, true]) {
+    assert.equal(firstMessageFor({ kind: 'first', variant, intro, v2: true, afterHours, greeting: 'brand' }), 'Вас вітає компанія Runferry! Чим можу допомогти?')
+  }
+  assert.equal(speakable(BRAND_TEXTS.first.short), 'Вас вітає компанія Runferry! Чим можу допомогти?')
+  assert.equal(speakable(BRAND_TEXTS.first.full), speakable(BRAND_TEXTS.first.short))
+  assert.deepEqual([BRAND_TEXTS.greeting.full, BRAND_TEXTS.greeting.short], [BRAND_HELLO, BRAND_HELLO])
+  // ніч (і в старому режимі VG_NO_ANSWER_MODE=ai): привітання компанії + AI-AFTER-HOURS(-REQUEST) без «Вам відповідає…»
+  for (const v2 of [true, false]) {
+    assert.equal(firstMessageFor({ kind: 'after_hours', v2, afterHours: true, greeting: 'brand' }), `${BRAND_HELLO} ${tailOf(AI_TEXTS.afterHours.full)} ${CALLBACK_PROMISE}`)
+    assert.equal(firstMessageFor({ kind: 'after_hours', v2, afterHours: true, category: 'openRequest', greeting: 'brand' }), `${BRAND_HELLO} ${tailOf(AI_TEXTS.afterHoursRequest.full)} ${CALLBACK_PROMISE}`)
+  }
+  assert.equal(firstMessageFor({ kind: 'after_hours', v2: true, afterHours: true, greeting: 'brand' }), 'Вас вітає компанія Runferry! Зараз неробочий час: ми працюємо з понеділка до п’ятниці, з дев’ятої до вісімнадцятої. Розкажіть, що вас цікавить, — я все передам, і ми зв’яжемося з вами в робочі години. Вам передзвонять протягом восьми робочих годин.')
+  // обговорення: без дзвінка ведучому (і вночі) ШІ відкриває розмову — з привітанням; після фрази 16 — без нього
+  assert.equal(firstMessageFor({ kind: 'discussion_unavailable', v2: true, greeting: 'brand' }), `${BRAND_HELLO} ${tailOf(AI_TEXTS.dsUnavailable.short)} ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'discussion_after_hours', v2: true, afterHours: true, greeting: 'brand' }), `${BRAND_HELLO} ${tailOf(AI_TEXTS.dsAfterHours.full)} ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'discussion_failed', v2: true, greeting: 'brand' }), `Вам передзвонять — що передати менеджеру? ${CALLBACK_PROMISE}`)
+  // старий режим після 04 і невдалого набору; повторна сесія — без «Вам відповідає…», без привітання
+  assert.equal(firstMessageFor({ kind: 'busy', greeting: 'brand' }), `З’єднати не вдалося — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'busy', afterHours: true, greeting: 'brand' }), `На жаль, з’єднати вас з оператором не вдалося. Ми вже повідомили про ваш дзвінок — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, note: { question: 'Де?' }, greeting: 'brand' }), `З’єднати не вдалося — я передам ваше запитання, і вам передзвонять. ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, failedBy: 'join', greeting: 'brand' }), `${speakable(TRANSFER_FAILED_JOIN.none)} ${CALLBACK_PROMISE}`)
+  // перезвін не записано: без обіцянки передзвону; привітання — лише якщо сесія відкриває розмову
+  assert.equal(firstMessageFor({ kind: 'after_hours', v2: true, afterHours: true, callbackStored: false, greeting: 'brand' }), `${BRAND_HELLO} ${CALLBACK_SAVE_FAILED}`)
+  assert.equal(firstMessageFor({ kind: 'busy', callbackStored: false, greeting: 'brand' }), CALLBACK_SAVE_FAILED)
+  // угоду не прийнято (C4): правило лишається — між привітанням і «Чим можу допомогти?»
+  assert.equal(firstMessageFor({ kind: 'first', variant: 'request', category: 'openRequest', v2: true, needsTerms: true, greeting: 'brand' }), `${BRAND_HELLO} ${TERMS_REQUIRED} Чим можу допомогти?`)
+  // повний перебір: жодного розкриття ШІ, запису чи «людини»; привітання — рівно один раз і лише там, де сесія відкриває розмову
+  const OPENS = ['first', 'after_hours', 'discussion_unavailable', 'discussion_after_hours']
+  let n = 0
+  for (const kind of [...OPENS, 'busy', 'transfer_failed', 'discussion_failed']) for (const v2 of [true, false]) for (const intro of [true, false]) for (const afterHours of [true, false]) for (const announced of [true, false]) for (const callbackStored of [null, true, false]) for (const needsTerms of [false, true]) for (const failedBy of ['dial', 'join']) for (const note of [null, { question: 'Де?' }]) for (const variant of ['request', 'nodata']) {
+    const o = { kind, variant, v2, intro, afterHours, announced, callbackStored, needsTerms, failedBy, note, category: needsTerms ? 'openRequest' : null, greeting: 'brand' }
+    const t = firstMessageFor(o)
+    const label = JSON.stringify(o)
+    assert.doesNotMatch(t, DISCLOSURE, label)
+    assert.doesNotMatch(t, /‖/, label)
+    assert.equal(t.startsWith(BRAND_HELLO), OPENS.includes(kind) && !announced, label)
+    assert.ok((t.match(/Вас вітає/g) || []).length <= 1, label)
+    n++
+  }
+  assert.equal(n, 7 * 2 * 2 * 2 * 2 * 3 * 2 * 2 * 2 * 2)
+  // без greeting (і з disclose) — усе як було: розкриття ШІ й оголошення про запис
+  assert.equal(firstMessageFor({ kind: 'first', variant: 'nodata', intro: true, v2: true, greeting: 'disclose' }), firstMessageFor({ kind: 'first', variant: 'nodata', intro: true, v2: true }))
+  assert.match(firstMessageFor({ kind: 'first', variant: 'nodata', intro: true, v2: true }), /штучний інтелект/)
+  assert.match(firstMessageFor({ kind: 'after_hours', afterHours: true }), /^Вітаємо! Це віртуальний помічник компанії Runferry\. Зверніть увагу: ми записуємо розмову/)
+})
+
+test('VG_GREETING=brand: інструкції — без «клієнт уже почув про запис на початку дзвінка», з правилом чесної відповіді «людина / робот / ШІ»; решта слово в слово як типово', () => {
+  assert.equal(HONEST_AI_RULE, 'Якщо клієнт прямо запитує, чи говорить він з людиною, роботом або ШІ, чесно відповідай, що ти віртуальний помічник компанії Runferry — штучний інтелект, а не людина. Ніколи не стверджуй, що ти людина.')
+  const hoursText = "з понеділка до п'ятниці, з 09:00 до 18:00"
+  const cases = [
+    { kind: 'first', category: 'openRequest', transferAllowed: true, v2: true },
+    { kind: 'first', category: null, transferAllowed: true, v2: true, transferMode: 'always' },
+    { kind: 'after_hours', afterHours: true, v2: true, hoursText },
+    { kind: 'after_hours', afterHours: true, urgentOnly: true, transferAllowed: true, v2: true, needsTerms: true, category: 'openRequest', resendAllowed: true },
+    { kind: 'transfer_failed', v2: true, note: { question: 'Де посилка?' }, failedBy: 'join' },
+    { kind: 'discussion_unavailable', v2: true, exceptionsOnly: true, transferAllowed: true, dsWhy: 'pending_call', secondLineConfirmed: true },
+    { kind: 'discussion_failed', v2: true, callbackTo: 'lead', callbackStored: false },
+    { kind: 'busy', transferAllowed: true, category: 'openRequest' }, // старий режим
+    { kind: 'after_hours', hoursText }, // старий режим, ніч
+  ]
+  for (const o of cases) {
+    const brand = buildInstructions({ ...o, greeting: 'brand' })
+    const plain = buildInstructions(o)
+    const label = JSON.stringify(o)
+    assert.ok(brand.includes(HONEST_AI_RULE), label)
+    assert.ok(brand.includes(RECORDING_NOTE_BRAND), label)
+    assert.match(brand, /Сам про запис розмови не говори; спитають — ми записуємо розмову, щоб точно опрацювати звернення/, label)
+    assert.doesNotMatch(brand, /уже почув|на початку дзвінка/, `${label}: вимоги «оголошено на початку» немає`)
+    assert.equal((brand.match(/Ніколи не стверджуй, що ти людина/g) || []).length, 1, label)
+    // поза правилом про запис — те саме, що типово (решту не чіпаємо)
+    assert.equal(brand.replace(`${RECORDING_NOTE_BRAND}\n${HONEST_AI_RULE}`, '<запис>'), plain.replace(/^Про запис розмови клієнт уже почув на початку дзвінка\.[^\n]*$/m, '<запис>'), label)
+    // типово — як і було
+    assert.match(plain, /Про запис розмови клієнт уже почув на початку дзвінка/, label)
+    assert.ok(!plain.includes(HONEST_AI_RULE), label)
+    assert.equal(buildInstructions({ ...o, greeting: 'disclose' }), plain, label)
+  }
+})
+
+test('VG_GREETING: config — типово disclose, brand (регістр і пробіли не важливі), невідоме значення — disclose з ознакою для попередження; банер — рядок «приветствие ИИ», вступ «не играется»', () => {
+  const pick = (env) => { const c = loadConfig(env); return [c.greetingMode, c.greetingModeBad] }
+  assert.deepEqual(pick({}), ['disclose', false])
+  assert.deepEqual(pick({ VG_GREETING: 'disclose' }), ['disclose', false])
+  assert.deepEqual(pick({ VG_GREETING: ' Brand ' }), ['brand', false])
+  assert.deepEqual(pick({ VG_GREETING: 'brnd' }), ['disclose', true])
+  const c = loadConfig({ VG_ANSWER_MODE: 'ai', VG_NO_ANSWER_MODE: 'ai', VG_GREETING: 'brand', VG_CLIENT_SYNTH: 'trial', VG_ALLOWED_CALLERS: '+380500000001' })
+  assert.match(newModesLine({ ...c, prompts: { intro: '/w/80.wav' } }, { aiReady: true, clientTrial: true, introSynth: true }), /ИИ сразу \(вступление не играется — VG_GREETING=brand,/)
+  assert.match(greetingLine(c), /^приветствие ИИ \(VG_GREETING=brand\): «Вас вітає компанія Runferry! Чим можу допомогти\?» — без вступления 80, без объявления о записи/)
+  assert.match(greetingLine(loadConfig({ VG_NO_ANSWER_MODE: 'ai', VG_GREETING: 'brand' })), /^приветствие ИИ/)
+  assert.match(greetingLine(loadConfig({ VG_GREETING: 'brand' })), /не действует/)
+  assert.equal(greetingLine(loadConfig({ VG_ANSWER_MODE: 'ai' })), null, 'типово рядка немає — банер як і був')
+  assert.match(newModesLine(loadConfig({ VG_ANSWER_MODE: 'ai' }), { aiReady: true }), /вступление нет/)
 })
