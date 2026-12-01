@@ -101,7 +101,9 @@ export function registerNotifications(app, deps) {
   // journal — что записать в журнал вместо фактических текста/сессии (chat-invite: ссылка на чат — это доступ к нему,
   // а журнал читает весь персонал; клиенту уходит полный текст).
   // meta — необов'язкові службові поля в запис журналу (напр. {source: 'voice-gateway', gcid}), без PII.
-  async function notifyClient({ serviceRequestId = null, sessionId = null, phone = null, text = null, event = 'custom', link = null, ttn = null, by = null, clientKey = null, journal = null, meta = null }) {
+  // smsOnly — лише SMS, без месенджера: співробітник прямо попросив «надішли SMS» (агент власника в Telegram-боті
+  // співробітників, staffAgent.js). Лише внутрішній виклик — /api/notify цього прапорця не передає.
+  async function notifyClient({ serviceRequestId = null, sessionId = null, phone = null, text = null, event = 'custom', link = null, ttn = null, by = null, clientKey = null, journal = null, meta = null, smsOnly = false }) {
     // Подтягиваем заявку (получатель, ссылки).
     let req = null
     if (serviceRequestId) {
@@ -176,7 +178,7 @@ export function registerNotifications(app, deps) {
     let via = null
     let ok = false
     let error = null
-    if (session && messengerOpen(session)) {
+    if (!smsOnly && session && messengerOpen(session)) {
       channel = session.channel
       try {
         const r = await senders[channel](session, body)

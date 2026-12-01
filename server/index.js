@@ -1288,7 +1288,9 @@ registerOperatorBot(app, { adminDb })
 // Telegram-бот СОТРУДНИКОВ по заявкам (поиск/внесение информации через ИИ с подтверждением кнопкой):
 // без TELEGRAM_STAFF_BOT_TOKEN и TELEGRAM_STAFF_WEBHOOK_SECRET вебхук не регистрируется (fail closed),
 // /api/staff-bot/link отвечает 503. ИИ — тот же клиент/модель, что и у остальных эндпоинтов.
-registerStaffBot(app, { adminDb, anthropic, AI_MODEL, buildUsage, mergeConsecutiveMessages, siteUrl: SITE_URL })
+// Владельцу — ещё агент (server/staffAgent.js): нотатка в ленту клиента, SMS через notifyClient, ремонт без 1С
+// (наша заявка + ТТН «до сервісу» по шаблону центра, ФОП и ключ НП — из fops.js).
+registerStaffBot(app, { adminDb, anthropic, AI_MODEL, buildUsage, mergeConsecutiveMessages, siteUrl: SITE_URL, notifyClient })
 // Журнал дзвінків: зеркальные события/результаты от операторского бота (X-Calls-Token).
 registerCalls(app, { adminDb })
 // Дзвінки з застосунку сервісу через АТС: основна — Binotel (BINOTEL_KEY/SECRET; запис → розшифровка →

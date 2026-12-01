@@ -10,6 +10,8 @@ import {
   STAFF_ROLES, STATUS_LABELS, DIAG_MAX, round2, clip, newId, displayNo, tName, normTtn, validateExpense,
   staffFromProfile, requestVisible, canEditRequest, canEditEstimate, createEstimateOps,
 } from './estimateEngine.js'
+// Агент власника (нотатка, SMS, ремонт, зведення по клієнту) — окремий модуль; інструменти бачить лише власник.
+import { createStaffAgent, agentAllowed } from './staffAgent.js'
 
 export { STAFF_ROLES, STATUS_LABELS, round2, displayNo }
 
@@ -41,7 +43,8 @@ export const phoneVariants = (norm) => {
 }
 
 // ==== Фабрика ядра ====
-// deps: { adminDb, anthropic, AI_MODEL, buildUsage, mergeConsecutiveMessages, siteUrl }
+// deps: { adminDb, anthropic, AI_MODEL, buildUsage, mergeConsecutiveMessages, siteUrl,
+//         notifyClient?, resolveFop?, np? } — последние три для агента владельца (staffAgent.js)
 export function createStaffBotCore(deps) {
   const { adminDb, anthropic, AI_MODEL, buildUsage } = deps
   const siteUrl = String(deps.siteUrl || 'https://my.runferry.com').replace(/\/$/, '')
@@ -181,6 +184,11 @@ export function createStaffBotCore(deps) {
     }
   }
 
+  const agent = createStaffAgent({
+    adminDb, siteUrl, findRequests, phoneVariants,
+    notifyClient: deps.notifyClient, resolveFop: deps.resolveFop, np: deps.np,
+  })
+
   const estimateSummary = (e) => e ? ({
     id: e.id,
     total: round2(e.total || 0),
@@ -242,6 +250,8 @@ export function createStaffBotCore(deps) {
 
   // Применить подтверждённое действие. Все проверки — заново, по свежим данным (внутри ops).
   const applyAction = async (staff, action) => {
+    // Действия агента владельца (нотатка, SMS, ремонт): своя проверка роли, лимитов и свои коды отказа.
+    if (action && agent.isAgentType(action.type)) return agent.applyAgentAction(staff, action)
     try {
       let r
       switch (action && action.type) {
@@ -405,6 +415,8 @@ export function createStaffBotCore(deps) {
   const runTool = async (name, input, ctx) => {
     const { staff, session } = ctx
     const p = input || {}
+    // Инструменты агента владельца: роль проверяет сам агент (не-владельцу их и не показывают).
+    if (agent.handles(name)) return agent.runTool(name, p, ctx)
     if (name === 'find_requests') {
       const r = await findRequests(staff, p)
       if (!r.error && r.requests.length === 1) session.currentRequestId = r.requests[0].id
@@ -413,6 +425,11 @@ export function createStaffBotCore(deps) {
     if (name === 'get_request') {
       const r = await getRequestDetails(staff, String(p.requestId || ''))
       if (!r.error) session.currentRequestId = r.request.id
+      // Владельцу — и последние записи ленты клиента (нотатки, SMS, ТТН): «агент показывает заметки».
+      if (!r.error && agentAllowed(staff) && r.request.clientPhone) {
+        const h = await agent.historyBrief(r.request.clientPhone, 5)
+        if (h && h.total) r.clientHistory = h
+      }
       return r
     }
     if (name.startsWith('propose_')) {
@@ -477,13 +494,18 @@ export function createStaffBotCore(deps) {
     while (history.length && history[0].role !== 'user') history.shift()
     const messages = [...history, { role: 'user', content: text }]
     const ctx = { staff, session, pending: { value: null } }
+    // Владельцу — ещё инструменты агента и блок инструкции к ним (список центров); остальным — как было.
+    const isOwnerAgent = agentAllowed(staff)
+    const tools = isOwnerAgent ? [...TOOLS, ...agent.TOOLS] : TOOLS
+    const ownerBlock = isOwnerAgent ? await agent.promptBlock() : ''
     let usage = null
     let reply = ''
     try {
       for (let i = 0; i < AI_ITERATIONS; i++) {
         // Последняя итерация — без вызова инструментов: модель отвечает по уже полученным результатам.
+        const system = systemPrompt(staff, session) + (ownerBlock ? `\n${ownerBlock}` : '')
         const msg = await anthropic.messages.create({
-          model: AI_MODEL, max_tokens: 1500, system: systemPrompt(staff, session), tools: TOOLS, messages,
+          model: AI_MODEL, max_tokens: 1500, system, tools, messages,
           ...(i === AI_ITERATIONS - 1 ? { tool_choice: { type: 'none' } } : {}),
         })
         if (buildUsage) usage = accumulateUsage(usage, buildUsage(msg.usage))
@@ -520,7 +542,7 @@ export function createStaffBotCore(deps) {
   return {
     resolveStaffByTelegram, createLinkToken, consumeLinkToken,
     requestVisible, canEditRequest, canEditEstimate,
-    findRequests, getRequestDetails, applyAction, ops,
+    findRequests, getRequestDetails, applyAction, ops, agent,
     loadSession, saveSession, setPending, claimPending, restorePending, expirePending, aiTurn, TOOLS,
   }
 }
