@@ -233,11 +233,13 @@ voice-gateway/
     ai-setup-elevenlabs.mjs  создать/обновить агента и инструменты ElevenLabs (без --apply — только план)
     fake-ai-server.mjs  поддельный ElevenLabs Agents (свой WebSocket) для тестов
     pcm.mjs      G.711 и смена частоты; hours.mjs — рабочее время
-    gcp.mjs      токен Google (метаданные ВМ или gcloud) и Secret Manager
+    gcp.mjs      токен Google (ключ сервисного аккаунта из GOOGLE_APPLICATION_CREDENTIALS, метаданные ВМ или gcloud)
+                 и Secret Manager
     journal.mjs  журнал data/calls-YYYY-MM-DD.jsonl
     storage.mjs  права 0700/0600, дневные логи с ротацией, путь голосового сообщения, сигнал перед записью, гудки 425 Гц,
                  удаление старых логов/карточек/журнала/сообщений
     config.mjs   настройки по умолчанию + переменные VG_*
+  deploy/        служба на VPS: юнит systemd, шаблон окружения, install.sh, update.sh, firewall.sh («Запуск на VPS»)
   data/          старое место данных (до 2026-10-17); теперь по умолчанию они вне репозитория, см. «Данные шлюза»
   cache/         синтезированные карточки, фразы prompt-*.wav и сигнал beep-1000hz-400ms.wav (в git не попадает)
 ```
@@ -571,6 +573,8 @@ Firestore не нужны (`--no-tts --no-lookup --card`). Журналы — в
 | `--allow +380…,…` | `VG_ALLOWED_CALLERS` | пусто — все внешние звонки (кроме менеджеров) получают «занято» (486) и идут дальше по сценарию Binotel; свой тестовый номер задавайте при запуске (плюс внутренние: 3-значный номер без `X-BINOTEL-GCID`) |
 | | `VG_ALLOWED_INTERNAL` | пусто = все внутренние; `907,906` — только эти линии |
 | | `VG_SIP_TRUST` | пусто: INVITE принимаются только с IP сервера Binotel (DNS + откуда пришёл 200 на REGISTER); список IP через запятую — добавить ещё адреса |
+| | `VG_SIP_PORT`, `VG_RTP_PORT`, `VG_RTP_PORT_RANGE` | пусто — SIP на случайном порту, RTP от 4000 (как раньше); на VPS 5070, 30000, 100 — RTP занимает 30000–30101, под эти порты правила ufw. Неверное значение — шлюз не стартует (код 2) |
+| | `GOOGLE_APPLICATION_CREDENTIALS` | не задано — токен Google из метаданных ВМ GCE, иначе `gcloud auth application-default print-access-token`; путь к JSON-ключу сервисного аккаунта — токен по ключу (VPS), без запасных путей: ошибка ключа видна сразу |
 | `--no-tts` / `--no-lookup` | `VG_TTS=0` / `VG_LOOKUP=0` | синтез и поиск включены |
 | `--card file.wav` | `VG_GENERIC_CARD_WAV` | нет (без синтеза — без карточки) |
 | `--max-calls N` | `VG_MAX_CALLS` | 2 (каждый звонок — 2 ноги, лимит линии Binotel — 5) |
@@ -714,7 +718,81 @@ VG_ENGINE_PATH="$PWD/voice-gateway/engine/sip-engine-next" voice-gateway/e2e-loc
 
 Сети в тестах нет.
 
-## Переезд на ВМ GCE (позже)
+## Запуск на VPS (Киев)
+
+С 2026-12-02 шлюз круглосуточно работает службой systemd на киевском VPS, а не на Mac: украинский адрес нужен Binotel
+для звонков на мобильные, там же позже встанет своя АТС. Адрес сервера, вход и история переезда — в записке
+`runferry-briefs/telephony/voice-gateway-vps-2026-12-02.md` (приватный репозиторий). Файлы развёртывания —
+`voice-gateway/deploy/`.
+
+**Одна регистрация на линии.** Прежде чем запускать шлюз где-то ещё (Mac, другая машина), остановите службу на VPS:
+`systemctl stop runferry-voice-gateway` (снимает регистрацию). И наоборот: перед запуском службы шлюз на Mac
+останавливают мягко — `pkill -INT -f "voice-gateway/brain/gateway.mjs"` (SIGINT снимает регистрацию).
+
+| Что | Где на VPS |
+|---|---|
+| Код (частичный клон публичного репозитория: `voice-gateway/`, `server/`), движок `sip-engine-ai`, `server/node_modules` | `/opt/runferry-voice-gateway/app` (root, только чтение для шлюза) |
+| Node 24 / pjproject 2.17 (+ консольный `pjsua` для проверок) | `/opt/node` / `/opt/pjproject-2.17` |
+| Записи фраз (тестовые, из `runferry-briefs/telephony/voice-prompts/wav-8k/mila`) | `/opt/runferry-voice-gateway/prompts/mila/` |
+| Настройки службы (секретов нет) | `/etc/runferry-voice-gateway/voice-gateway.env` (root:voicegw 0640), шаблон — `deploy/voice-gateway.env.example` |
+| Ключ сервисного аккаунта `voice-gateway-vps` | `/etc/runferry-voice-gateway/gcp-sa.json` (voicegw 0600) |
+| Данные шлюза (журнал, логи движка, расшифровки ИИ, перезвоны) и кеш фраз; `ai-elevenlabs.json` | `/var/lib/runferry-voice-gateway/data`, `…/cache` (voicegw, 0700) |
+| Служба | `runferry-voice-gateway` (юнит `deploy/runferry-voice-gateway.service`), пользователь `voicegw` (не root) |
+| Журнал выкаток | `/opt/runferry-voice-gateway/DEPLOYS` (время, коммит, ref) |
+
+**Обновление** (любая ветка, тег или коммит, уже запушенные в GitHub):
+
+```sh
+ssh root@<vps> /opt/runferry-voice-gateway/app/voice-gateway/deploy/update.sh origin/<ветка>
+```
+
+Скрипт: `git fetch` → checkout коммита → `npm ci` в `server/` (только если сменился `package-lock.json`) → сборка движка
+(`make` пересобирает, только если менялись `engine.cpp`/`Makefile`) → юнит systemd (если менялся) → перезапуск →
+ждёт «линия зарегистрирована» (до 60 с) и печатает хвост журнала. Перезапуск обрывает разговоры, поэтому при занятых
+RTP-портах (идёт звонок) скрипт не перезапускает (код 3) — повторить позже или `--force`. `--no-restart` — только
+подготовить, `--tests` — сначала прогнать тесты мозга. Откат — тот же скрипт с прежним коммитом (строка «код: старый →
+новый»). **Ветку для VPS делайте от этой (или влейте её):** без входа по ключу сервисного аккаунта (`gcp.mjs`) и
+фиксированных портов шлюз на VPS не прочитает секрет линии и не пройдёт через ufw.
+
+**Журналы.** Строки шлюза — `journalctl -u runferry-voice-gateway -f` (время в строке — Киев); лог движка pjsip и
+журнал звонков — `/var/lib/runferry-voice-gateway/data/logs/` и `…/data/calls-*.jsonl`. Остановка / запуск —
+`systemctl stop|start runferry-voice-gateway`; настройки — правка `voice-gateway.env` и `systemctl restart`.
+
+**Надзор.** `Restart=always` через 5 с: падение мозга, выход после частых падений движка (> 5 за 10 мин), ошибка старта
+(нет сети при загрузке → Secret Manager недоступен, код 2) — systemd поднимает снова, без предела попыток. Единичное
+падение движка мозг переживает сам (перезапуск движка через 3 с). `KillMode=mixed`: при остановке SIGTERM получает
+только мозг — он кладёт звонки, снимает регистрацию и гасит движок; через 20 с остатки — SIGKILL. Служба включена
+(`systemctl enable`) и стартует после загрузки, когда поднята сеть.
+
+**Сеть.** `VG_SIP_PORT=5070`, RTP `30000–30101` (`VG_RTP_PORT=30000`, `VG_RTP_PORT_RANGE=100`); порт 5060 и
+10000–20000 оставлены будущей АТС. `deploy/firewall.sh` открывает их в ufw только для сетей Binotel `45.91.130.0/24`,
+`194.88.218.0/24`, `194.88.219.0/24`, `185.100.66.0/24` (комментарий `runferry: voice gateway`); остальные правила
+(SSH, WireGuard, прокси браузера) он не трогает. Сменили порты в `voice-gateway.env` — снова `firewall.sh`, затем
+перезапуск. У VPS публичный адрес прямо на интерфейсе (без NAT), Contact и SDP шлюз пишет с ним.
+
+**Доступ к Google.** Сервисный аккаунт `voice-gateway-vps@droidmaps-runferry.iam.gserviceaccount.com`:
+`roles/datastore.viewer` на проект (чтение Firestore для карточки и ИИ) и `roles/secretmanager.secretAccessor` только
+на секретах `binotel-line-901` и `elevenlabs-api-key`. Писать в Firestore он не может — `VG_AI_SAVE=firestore` на VPS
+потребует отдельной роли. Ключ JSON лежит только на VPS (0600); замена ключа: создать новый ключ этого аккаунта,
+положить на место `gcp-sa.json`, `systemctl restart runferry-voice-gateway`, проверить регистрацию, удалить старый ключ
+в IAM.
+
+**Установка с нуля** (новый сервер, Ubuntu 24.04 x86_64, root):
+
+```sh
+scp voice-gateway/deploy/install.sh root@<vps>:/root/ && ssh root@<vps> bash /root/install.sh origin/<ветка>
+```
+
+`install.sh` ставит пакеты сборки, Node 24 (архив nodejs.org со сверкой SHA-256), собирает pjproject 2.17 из исходников
+(архив GitHub со сверкой SHA-256 — тем же, что у Homebrew; без видео, звуковых карт и TLS, 5–15 мин на 1 vCPU), создаёт
+пользователя `voicegw` и каталоги, клонирует код, вызывает `update.sh --no-restart`, ставит и включает юнит (не
+запускает), правила ufw. Затем вручную: ключ сервисного аккаунта → `gcp-sa.json`, `ai-elevenlabs.json` с Mac →
+`/var/lib/runferry-voice-gateway/data/`, записи `mila/*.wav` → `/opt/runferry-voice-gateway/prompts/mila/`, тестовые
+номера в `voice-gateway.env`, остановить шлюз на Mac, `systemctl start runferry-voice-gateway`. Проверка движка на
+сервере: `PJSUA=/opt/pjproject-2.17/bin/pjsua ENGINE=$PWD/voice-gateway/engine/sip-engine-ai voice-gateway/engine/smoke-test.sh`
+(из копии кода, куда можно писать: скрипт пишет журналы рядом с собой).
+
+## Переезд на ВМ GCE (вариант, не сделан)
 
 1. ВМ e2-small в европейском регионе (ближе к Binotel, например europe-central2), Ubuntu LTS, Node 24.
 2. pjproject 2.17 собрать из исходников (Homebrew там нет) и поправить пути `PJ`/библиотек в `engine/Makefile`

@@ -9,7 +9,8 @@
 #   --force       перезапустить, даже если идёт звонок
 #   --tests       перед перезапуском прогнать тесты мозга (node --test, ~1–3 мин на 1 vCPU)
 set -euo pipefail
-
+# Всё тело — в функции main: bash читает её целиком до запуска, а git checkout ниже может переписать этот файл.
+main() {
 APP=/opt/runferry-voice-gateway/app
 ENV_FILE=/etc/runferry-voice-gateway/voice-gateway.env
 UNIT=runferry-voice-gateway
@@ -50,8 +51,8 @@ fi
 # Компоновщик пишет новый файл, а не поверх старого — работающий движок это не задевает.
 make -s -C voice-gateway/engine sip-engine-ai
 
-# Юнит systemd — из репозитория
-if ! cmp -s "voice-gateway/deploy/$UNIT.service" "/etc/systemd/system/$UNIT.service"; then
+# Юнит systemd — из репозитория (в ветке без voice-gateway/deploy/ остаётся установленный)
+if [ -f "voice-gateway/deploy/$UNIT.service" ] && ! cmp -s "voice-gateway/deploy/$UNIT.service" "/etc/systemd/system/$UNIT.service"; then
   install -m 0644 "voice-gateway/deploy/$UNIT.service" "/etc/systemd/system/$UNIT.service"
   systemctl daemon-reload
   echo "юнит $UNIT обновлён"
@@ -93,3 +94,6 @@ done
 journalctl -u "$UNIT" --since "$since" -o cat --no-pager | tail -n 40
 echo "регистрации нет за 60 с — смотрите journalctl -u $UNIT" >&2
 exit 1
+}
+main "$@"
+exit $?
