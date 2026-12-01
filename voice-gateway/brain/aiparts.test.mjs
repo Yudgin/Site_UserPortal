@@ -173,6 +173,9 @@ test('ElevenLabs: інструменти — client, з відповіддю л�
   const a = agentBody({ llm: 'claude-sonnet-5-5', voiceId: 'v', toolIds: ['t1'], retentionDays: 30 })
   const c = a.conversation_config
   assert.equal(c.asr.user_input_audio_format, 'pcm_8000')
+  assert.equal(c.asr.provider, 'scribe_v3_live')
+  assert.equal(c.agent.prompt.reasoning_effort, 'none')
+  assert.equal(agentBody({ llm: 'claude-opus-5-5', voiceId: 'v', toolIds: [], retentionDays: 30 }).conversation_config.agent.prompt.reasoning_effort, 'low')
   assert.equal(c.tts.agent_output_audio_format, 'pcm_8000')
   assert.equal(c.agent.language, 'uk')
   assert.equal(c.agent.disable_first_message_interruptions, true)
