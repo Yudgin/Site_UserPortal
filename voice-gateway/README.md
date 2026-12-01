@@ -788,9 +788,13 @@ scp voice-gateway/deploy/install.sh root@<vps>:/root/ && ssh root@<vps> bash /ro
 пользователя `voicegw` и каталоги, клонирует код, вызывает `update.sh --no-restart`, ставит и включает юнит (не
 запускает), правила ufw. Затем вручную: ключ сервисного аккаунта → `gcp-sa.json`, `ai-elevenlabs.json` с Mac →
 `/var/lib/runferry-voice-gateway/data/`, записи `mila/*.wav` → `/opt/runferry-voice-gateway/prompts/mila/`, тестовые
-номера в `voice-gateway.env`, остановить шлюз на Mac, `systemctl start runferry-voice-gateway`. Проверка движка на
-сервере: `PJSUA=/opt/pjproject-2.17/bin/pjsua ENGINE=$PWD/voice-gateway/engine/sip-engine-ai voice-gateway/engine/smoke-test.sh`
-(из копии кода, куда можно писать: скрипт пишет журналы рядом с собой).
+номера в `voice-gateway.env`, остановить шлюз на Mac, `systemctl start runferry-voice-gateway`.
+
+Проверки на сервере (от root): доступ без регистрации линии — `deploy/check-access.mjs` (команда в его шапке); движок с
+настоящим pjsua — `cd /opt/runferry-voice-gateway/app && PATH=/opt/node/bin:$PATH PJSUA=/opt/pjproject-2.17/bin/pjsua
+PROMPTS=/opt/runferry-voice-gateway/prompts/mila ENGINE=$PWD/voice-gateway/engine/sip-engine-ai
+voice-gateway/engine/smoke-test.sh` (2026-12-02: 14 из 14; журналы — в `voice-gateway/engine/.smoke/`, порты 127.0.0.1
+5091–5098, службу останавливать не нужно).
 
 ## Переезд на ВМ GCE (вариант, не сделан)
 
