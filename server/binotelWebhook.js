@@ -536,7 +536,8 @@ export function decideCallSettings({ fields, routing, lookup, siteUrl, nowMs = D
 // ---------- пересилання в 1С bot:/binotel2 ----------
 
 // 1С реєструє дзвінок 8–30 с; чекаємо з запасом, але не вічно (обробник уже відповів, це лише фонова робота).
-const FORWARD_TIMEOUT_MS = Number(process.env.BINOTEL_FORWARD_TIMEOUT_MS || 60000)
+// Ціле число мс; «60s», «0» тощо → 60 с (NaN обривав би кожне пересилання за мілісекунди — ревʼю 2026-12-01).
+const FORWARD_TIMEOUT_MS = posInt(process.env.BINOTEL_FORWARD_TIMEOUT_MS) ?? 60000
 const FORWARD_RETRY_DELAY_MS = 3000
 // Захист від петлі (якщо bot:/binotel2 колись сам покличе нас тим самим тілом; у apiCallSettings немає id дзвінка, тож
 // ключ — саме тіло): те саме тіло частіше ніж раз на 5 с — 'skipped-duplicate'; більше 3 разів за 3 хв — 'skipped-loop'
@@ -652,14 +653,18 @@ export async function forwardToOnec({
       // redirect 'manual': 301/302 перетворили б POST на GET (і понесли б Basic на іншу адресу) — 3xx це помилка налаштування
       const res = await fetchImpl(url, { method: 'POST', headers, body, signal: ac.signal, redirect: 'manual' })
       let text = ''
-      try { text = await readCapped(res, FORWARD_REPLY_READ_MAX) } catch { /* тіло відповіді не обов'язкове */ }
+      let bodyError = null
+      // Статус 1С уже віддала — тіло відповіді необов'язкове; тайм-аут на ньому лише позначаємо.
+      try { text = await readCapped(res, FORWARD_REPLY_READ_MAX) } catch { bodyError = ac.signal.aborted ? 'reply body timeout' : 'reply body error' }
       const reply = text.slice(0, FORWARD_REPLY_MAX) || null
-      if (res.status >= 200 && res.status < 300) return { status: 'ok', httpStatus: res.status, reply }
-      return { status: 'http-error', httpStatus: res.status, reply, retry: RETRY_HTTP.has(res.status) }
+      if (res.status >= 200 && res.status < 300) return { status: 'ok', httpStatus: res.status, reply, error: bodyError }
+      return { status: 'http-error', httpStatus: res.status, reply, error: bodyError, retry: RETRY_HTTP.has(res.status) }
     } catch (e) {
       if (ac.signal.aborted) return { status: 'timeout', error: `no answer in ${timeoutMs} ms` }
       const code = String(e?.cause?.code || e?.code || '')
-      return { status: 'network-error', error: (code || String(e?.message || e)).slice(0, 200), retry: RETRY_NET.has(code) }
+      // Без коду (напр. «bad port») — причина з cause, а не загальне «fetch failed».
+      const detail = code || String(e?.cause?.message || e?.message || e)
+      return { status: 'network-error', error: detail.slice(0, 200), retry: RETRY_NET.has(code) }
     } finally {
       clearTimeout(timer)
     }
@@ -861,8 +866,12 @@ export function registerBinotelWebhook(app, deps) {
     if (!journalRef) return
     // Основний запис журналу має лягти першим: його set без merge затер би поле forward.
     if (write) await write.catch(() => {})
-    await journalRef.set({ forward: { ...plan.entry, ...r, at: nowIso() }, ...(expireAt ? { expireAt } : {}) }, { merge: true })
-      .catch((e) => console.error('binotel/forward journal:', e.message))
+    try {
+      // await у try: Firestore на невалідних даних кидає синхронно, .catch промісу цього не ловить
+      await journalRef.set({ forward: { ...plan.entry, ...r, at: nowIso() }, ...(expireAt ? { expireAt } : {}) }, { merge: true })
+    } catch (e) {
+      console.error('binotel/forward journal:', e?.message || e)
+    }
   }
 
   const handleCallSettings = async (req, reply) => {
@@ -976,7 +985,9 @@ export function registerBinotelWebhook(app, deps) {
     reply(result.response, Object.keys(headers).length ? headers : null)
 
     // Пересилання стартує одразу після відповіді (паралельно з дзеркалом), чекаємо його в кінці обробника.
-    const forwarding = fwdPlan?.body ? runForward(fwdPlan, journalRef, write, expireAt) : null
+    // .catch одразу: якщо обробник вийде з винятком раніше за await нижче, відхилення не стане необробленим (Node 20
+    // на ньому завершує процес).
+    const forwarding = fwdPlan?.body ? runForward(fwdPlan, journalRef, write, expireAt).catch((e) => console.error('binotel/forward:', e?.message || e)) : null
 
     // Дзеркало в callEvents — некритичне, після відповіді; лише для вхідних, на які ми відповіли по суті (інакше
     // дублювали б картки старого бота).

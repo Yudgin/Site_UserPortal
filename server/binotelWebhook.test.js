@@ -239,7 +239,7 @@ test('pickRequests і clip', () => {
 })
 
 // ---------- маршрут цілком на підробленому Firestore ----------
-function fakeDb({ routing, requests = [], profile = null, orders = [], slowMs = 0, journalMs = 0, throwOnParsedKey = null }) {
+function fakeDb({ routing, requests = [], profile = null, orders = [], slowMs = 0, journalMs = 0, throwOnParsedKey = null, throwOnMerge = false }) {
   const writes = []
   const reads = []
   const delay = (v) => new Promise((r) => setTimeout(() => r(v), slowMs))
@@ -262,6 +262,7 @@ function fakeDb({ routing, requests = [], profile = null, orders = [], slowMs = 
             set: (data, opts) => {
               // як справжній клієнт Firestore: недопустиме ім'я поля → СИНХРОННИЙ виняток
               if (throwOnParsedKey != null && data.parsed && Object.prototype.hasOwnProperty.call(data.parsed, throwOnParsedKey)) throw new Error('Element at index 0 should not be an empty string.')
+              if (throwOnMerge && opts?.merge && (name === 'binotelEvents' || name === 'callEvents')) throw new Error('Cannot use "undefined" as a Firestore value')
               return (async () => {
                 // journalMs — лише основний запис журналу (не merge-дописування результату пересилання)
                 if (journalMs && name === 'binotelEvents' && !opts?.merge) await new Promise((r) => setTimeout(r, journalMs))
@@ -1231,4 +1232,52 @@ test('binotel2 (ревʼю безпеки): відповідь 1С читаєт�
   // звичайна коротка відповідь — повністю
   const r2 = await forwardToOnec({ ...TARGET, body: Buffer.from(FORM), fetchImpl: async () => new Response('Зареєстровано', { status: 200 }) })
   assert.equal(r2.reply, 'Зареєстровано')
+})
+
+test('binotel2 (ревʼю Node 20): тайм-аут з env «60s» не стає NaN; тайм-аут на тілі відповіді позначено; причина без коду не губиться', async () => {
+  process.env.BINOTEL_FORWARD_TIMEOUT_MS = '60s'
+  const { forwardToOnec: fwd } = await import('./binotelWebhook.js?bad-timeout')
+  delete process.env.BINOTEL_FORWARD_TIMEOUT_MS
+  // справжній fetch переривається сигналом — і підробка теж
+  const slowOk = (url, init) => new Promise((resolve, reject) => {
+    const t = setTimeout(() => resolve(new Response('ok', { status: 200 })), 40)
+    init.signal.addEventListener('abort', () => { clearTimeout(t); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })) })
+  })
+  const r1 = await fwd({ ...TARGET, body: Buffer.from(FORM), fetchImpl: slowOk })
+  assert.equal(r1.status, 'ok', 'NaN-тайм-аут обірвав би за мілісекунди')
+  // заголовки прийшли, тіло зависло: статус є, тіло — 'reply body timeout'
+  const stalledBody = (url, init) => Promise.resolve(new Response(new ReadableStream({
+    start(c) { init.signal.addEventListener('abort', () => c.error(Object.assign(new Error('aborted'), { name: 'AbortError' }))) },
+  }), { status: 200 }))
+  const r2 = await forwardToOnec({ ...TARGET, body: Buffer.from(FORM), fetchImpl: stalledBody, timeoutMs: 50 })
+  assert.deepEqual([r2.status, r2.httpStatus, r2.reply, r2.error, r2.attempts], ['ok', 200, null, 'reply body timeout', 1])
+  // мережева помилка без коду (заборонений порт тощо) — у журналі причина, а не «fetch failed»
+  const badPort = async () => { const e = new TypeError('fetch failed'); e.cause = new Error('bad port'); throw e }
+  const r3 = await forwardToOnec({ ...TARGET, body: Buffer.from(FORM), fetchImpl: badPort, sleep: async () => {} })
+  assert.deepEqual([r3.status, r3.error, r3.attempts], ['network-error', 'bad port', 1])
+})
+
+test('binotel2 (ревʼю Node 20): синхронна відмова Firestore при дописуванні результату і в дзеркалі — без необробленого відхилення', async () => {
+  const unhandled = []
+  const onUnhandled = (e) => unhandled.push(e)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const f = fakeFetch()
+    // дзеркало в callEvents теж кидає синхронно: обробник виходить з винятком раніше, ніж дочекається пересилання
+    const db = fakeDb({ routing: { scope: 'all', mode: 'route', routeId: 466367, mirrorCallEvents: true, forwardTo1C: true }, requests: [SR({ clientPhone: '+380675499555' })], throwOnMerge: true })
+    await withServer(db, async (base) => {
+      const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: FORM_H })
+      assert.equal(r.headers.get('x-runferry-forward'), 'binotel2')
+      await r.json()
+      await waitFor(() => f.calls.length === 1)
+      await new Promise((res) => setTimeout(res, 50))
+      const ok = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM.replace('0675499555', '0631234567'), headers: FORM_H })
+      assert.equal(ok.status, 200, 'сервер живий')
+      await ok.json()
+      await new Promise((res) => setTimeout(res, 50))
+    }, 'test-token', fwdDeps(f))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
 })
