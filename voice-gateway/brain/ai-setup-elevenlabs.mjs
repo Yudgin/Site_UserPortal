@@ -54,6 +54,9 @@ export function toolConfig(t) {
   }
 }
 
+// reasoning_effort ElevenLabs: Sonnet/Haiku — 'none'; у Claude Opus роздуми не вимикаються — 'low'
+export const reasoningEffortFor = (llm) => (/^claude-opus/.test(String(llm || '')) ? 'low' : 'none')
+
 // concurrencyLimit — як VG_MAX_CALLS (config.maxCalls, 2): кожен дзвінок тримає не більше однієї розмови ШІ
 export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit = 2 }) {
   return {
@@ -66,12 +69,15 @@ export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLim
         prompt: {
           prompt: buildInstructions({ kind: 'busy' }), // на кожен дзвінок — переозначення
           llm,
+          // Без роздумів перед відповіддю (телефон: затримка важливіша); Opus 5.5 вимкнути їх не дає — тоді low
+          reasoning_effort: reasoningEffortFor(llm),
           temperature: 0.3,
           tool_ids: toolIds,
           built_in_tools: { end_call: null, language_detection: null, transfer_to_number: null, transfer_to_agent: null, skip_turn: null, play_keypad_touch_tone: null, voicemail_detection: null },
         },
       },
-      asr: { provider: 'scribe_realtime', quality: 'high', user_input_audio_format: FORMAT, keywords: ['Runferry', 'кораблик', 'прикормочний', 'ехолот', 'пульт'] },
+      // Scribe v3 Live (з 2026-11-10; рішення власника 2026-12-02): менше помилок у словах і змісті, ціна та сама
+      asr: { provider: 'scribe_v3_live', quality: 'high', user_input_audio_format: FORMAT, keywords: ['Runferry', 'кораблик', 'прикормочний', 'ехолот', 'пульт'] },
       tts: { model_id: 'eleven_v4_turbo', voice_id: voiceId, agent_output_audio_format: FORMAT, stability: 0.5, speed: 1.0, similarity_boost: 0.8 },
       turn: { turn_timeout: 7, turn_eagerness: 'normal', silence_end_call_timeout: -1 },
       conversation: {
