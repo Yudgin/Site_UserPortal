@@ -1866,8 +1866,12 @@ droidmaps-runferry). Переменные: 38 → 40 (`SHOP_SITE_TOKEN` из с�
   5 последних записей ленты клиента заявки.
 - `propose_add_client_note` — клиент по телефону, по заявке или по текущей заявке разговора (телефон и заявка вместе
   должны совпасть). Запись `clientHistory/hn_<uuid>` по схеме ленты (`runferry-briefs/onec/client-history-migration-
-  2026-10-18.md`, раздел 3): `kind: note`, `sub: staff`, `author {uid, name, role}`, `source {sys: portal,
-  coll: staffBotSessions, id: <чат>, path: telegram-bot}`, `visibility: staff`. Повтор той же дії — `DUPLICATE`.
+  2026-10-18.md`, раздел 3): `kind: note`, `sub: staff`, `author {uid, name, role}`, `source {sys: staffbot,
+  coll: staffBotSessions, id: <чат>}`, `visibility: staff`. Повтор той же дії — `DUPLICATE`.
+  **Правило для всех писателей ленты** (записка, раздел 3.3; согласовано с сессией истории клиента 2026-12-01): первый
+  создаёт запись целиком; повтор того же id (`nt_`, `np_`) в транзакции заменяет только содержимое — `phone`, `at`,
+  `kind`, `sub`, `direction`, `text`, `author`, `source`, `requestId`, `callId`, `refs`, `updatedAt` — и не трогает
+  `createdAt`, `links`, `onec`, `importBatch`, `hidden`, `expireAt`, `visibility` (скрытая запись не «воскресает»).
 - `propose_send_sms` — текст составляет ИИ по-украински (буквы ы/э/ъ/ё — отказ), до 300 символов; карточка
   показывает номер, текст и число SMS. Отправка — `notifyClient` (`event: custom`, `smsOnly`, ключ `tg-<id дії>`,
   `meta.source: staff-bot`) → журнал `notifications`; отметка `clientHistory/nt_<id журнала>` (`kind: message`,

@@ -154,7 +154,10 @@ export function createStaffAgent(deps) {
     }
   }
 
-  // Запис у стрічку. merge — та сама подія з іншого джерела (проєкція сесії історії клієнта) дасть той самий id.
+  // Запис у стрічку — за правилом для всіх писачів (записка історії клієнта, розділ 3.3): перший створює запис цілком,
+  // повторний з тим самим id (наш повтор, проєкція іншого джерела, звірка) оновлює лише вміст і НЕ чіпає службові поля
+  // createdAt, links, onec, importBatch, hidden, expireAt, visibility (інакше прихована запис знову стала б видимою).
+  const HISTORY_CONTENT = ['phone', 'at', 'kind', 'sub', 'direction', 'text', 'author', 'source', 'requestId', 'callId', 'refs', 'updatedAt']
   const historyEntry = (fields) => {
     const now = nowIso()
     return {
@@ -167,7 +170,16 @@ export function createStaffAgent(deps) {
   }
   const writeHistorySoft = async (id, fields) => {
     try {
-      await col('clientHistory').doc(id).set(historyEntry(fields), { merge: true })
+      const ref = col('clientHistory').doc(id)
+      const entry = historyEntry(fields)
+      await adminDb.runTransaction(async (tx) => {
+        const s = await tx.get(ref)
+        if (!s.exists) { tx.set(ref, entry); return }
+        // update замінює поля верхнього рівня цілком (source/refs/author — без змішування з чужими ключами).
+        const patch = {}
+        for (const k of HISTORY_CONTENT) patch[k] = entry[k]
+        tx.update(ref, patch)
+      })
     } catch (e) {
       console.error('staffAgent history', id, e && e.message) // лише id: тексти — персональні дані
     }
@@ -554,7 +566,8 @@ export function createStaffAgent(deps) {
     const ref = col('clientHistory').doc(p.entryId)
     const entry = historyEntry({
       phone: p.phone, kind: 'note', sub: 'staff', text: p.text, author: authorOf(staff),
-      source: { sys: 'portal', coll: 'staffBotSessions', id: p.chatId || null, path: 'telegram-bot' }, requestId: p.requestId,
+      // sys 'staffbot' — бот співробітників (схема стрічки); path у схемі — лише шлях до документа-джерела, тут його немає.
+      source: { sys: 'staffbot', coll: 'staffBotSessions', id: p.chatId || null }, requestId: p.requestId,
     })
     const created = await adminDb.runTransaction(async (tx) => {
       const s = await tx.get(ref)

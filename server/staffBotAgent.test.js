@@ -69,7 +69,13 @@ class FakeDb {
     this.chain = new Promise((r) => { release = r })
     await prev
     try {
-      return await fn({ get: (ref) => ref.get(), set: (ref, v, opts) => this.set(ref._col, ref.id, v, opts), delete: (ref) => { delete this.col(ref._col)[ref.id] } })
+      return await fn({
+        get: (ref) => ref.get(),
+        set: (ref, v, opts) => this.set(ref._col, ref.id, v, opts),
+        // как Firestore update: документ должен существовать, поля верхнего уровня заменяются целиком
+        update: (ref, v) => { const c = this.col(ref._col); if (!c[ref.id]) throw new Error(`no doc ${ref._col}/${ref.id}`); Object.assign(c[ref.id], clone(v)) },
+        delete: (ref) => { delete this.col(ref._col)[ref.id] },
+      })
     } finally { release() }
   }
 }
@@ -209,7 +215,7 @@ test('note: client by phone; apply writes the clientHistory entry of the shared 
   assert.deepEqual([e.kind, e.sub, e.direction, e.visibility, e.atPrecision], ['note', 'staff', null, 'staff', 'second'])
   assert.equal(e.text, 'Просив дзвонити після 18:00')
   assert.deepEqual(e.author, { uid: 'u-owner', name: 'Власник', role: 'owner' })
-  assert.deepEqual(e.source, { sys: 'portal', coll: 'staffBotSessions', id: 'chat-x', path: 'telegram-bot' })
+  assert.deepEqual(e.source, { sys: 'staffbot', coll: 'staffBotSessions', id: 'chat-x' })
   assert.equal(e.requestId, null)
   assert.equal((await core.applyAction(S.owner, action)).code, 'DUPLICATE')
 })
@@ -550,6 +556,24 @@ test('conversation focus: an action by another phone moves off the old request; 
   assert.deepEqual([s3.currentRequestId, s3.currentClientPhone], [null, '+380631112233'])
   anthropic.queue.push((req) => { assert.match(req.system, /ПОТОЧНИЙ КЛІЄНТ \(контекст розмови\): телефон \+380631112233/); return endTurn('ok') })
   assert.equal((await core.aiTurn({ session: s3, staff: S.owner, text: 'що ще' })).reply, 'ok')
+})
+
+test('feed rule for all writers: a repeated id updates only the content, service fields stay (hidden, links, onec, createdAt…)', async () => {
+  const { action } = await propose(S.owner, 'propose_send_sms', { requestId: 'sr-1', text: 'Добрий день! Повтор запису.' })
+  const id = `nt_ntf-sr-1-custom-tg-${action.id}`
+  // запис уже є: її створила й приховала інша сторона (проєкція журналу, звірка) і склеїла з копією 1С
+  const service = { createdAt: '2020-01-01T00:00:00.000Z', links: [{ sys: 'onec', coll: 'history', id: 'oc_x' }], onec: { key9: '673833000' },
+    importBatch: 'b-1', hidden: { at: '2020-01-02T00:00:00.000Z', by: 'u-owner', reason: 'дубль' }, expireAt: '2029-01-01T00:00:00.000Z', visibility: 'client' }
+  db.set('clientHistory', id, { phone: '+380673833000', at: '2020-01-01T00:00:00.000Z', kind: 'message', sub: 'sms', text: 'старий текст',
+    source: { sys: 'notify', coll: 'notifications', id: 'x', path: 'notifications/x' }, refs: { notificationId: 'x', extra: 1 }, ...service })
+  const r = await core.applyAction(S.owner, action)
+  assert.equal(r.code, 'SENT', r.text)
+  const e = db.get('clientHistory', id)
+  for (const [k, v] of Object.entries(service)) assert.deepEqual(e[k], v, `службове поле ${k} не змінилось`)
+  assert.equal(e.text, 'SMS: Добрий день! Повтор запису.')
+  assert.deepEqual(e.source, { sys: 'notify', coll: 'notifications', id: `ntf-sr-1-custom-tg-${action.id}` }, 'source замінено цілком, без чужого path')
+  assert.deepEqual(e.refs, { notificationId: `ntf-sr-1-custom-tg-${action.id}` })
+  assert.equal(e.requestId, 'sr-1')
 })
 
 test('repair ids are readable and dated by Kyiv time', () => {
