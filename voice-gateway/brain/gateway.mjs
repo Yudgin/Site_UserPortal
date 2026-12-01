@@ -13,6 +13,8 @@
 // потрібен рушій зі звуком до мозку (engine/sip-engine-ai, ready.audio) і агент ElevenLabs (ai-setup-elevenlabs.mjs).
 // VG_ANSWER_MODE=ai — ШІ бере трубку одразу (вступ 80, перша фраза за даними); VG_JOIN_ON_CALLBACK=1 — менеджер, що
 // передзвонив, приєднується до клієнта (міст або REFER); VG_HOLD_TONE=ringback — гудки замість 05-hold у нових гілках.
+// VG_GREETING=brand — розмову з ШІ відкриває «Вас вітає компанія Runferry!»: без вступу 80, без оголошення про запис і без
+// «віртуальний помічник» (типово disclose — як і було).
 // Черга B: VG_DS_SOURCE — гілка обговорення (фраза 13/14/15 і дзвінок ведучому, route.mjs), пропуски ведучих —
 // <data>/staff-state.json; VG_DS_EVENTS_URL — події для сервера режиму (типово вимкнено); VG_AI_COST_FETCH — фактична ціна
 // розмови з ШІ від ElevenLabs у фоні після її кінця (у файл розшифровки й консоль).
@@ -270,7 +272,8 @@ export function summary(e) {
 // клієнтських фраз дозволено; introSynth — вступ 80 саме синтезується пробно (файла ще немає, за секунди буде)
 export function newModesLine(config, { aiReady = false, clientTrial = false, introSynth = false } = {}) {
   const m = []
-  if (config.answerMode === 'ai') m.push(`ИИ сразу${aiReady ? '' : ' (ИИ не готов — по-старому)'} (вступление ${config.prompts?.intro ? 'есть' : introSynth ? 'пробный синтез' : 'нет'}, перевод по просьбе ${config.aiFirstTransfer === 'always' ? 'сразу' : 'по правилам заявки'}, предохранитель ${config.aiBreaker ? `${config.aiBreaker.fails}/${config.aiBreaker.windowMs / 60000}/${config.aiBreaker.offMs / 60000}` : 'выкл'})`)
+  const brand = config.greetingMode === 'brand'
+  if (config.answerMode === 'ai') m.push(`ИИ сразу${aiReady ? '' : ' (ИИ не готов — по-старому)'} (вступление ${brand ? 'не играется — VG_GREETING=brand' : config.prompts?.intro ? 'есть' : introSynth ? 'пробный синтез' : 'нет'}, перевод по просьбе ${config.aiFirstTransfer === 'always' ? 'сразу' : 'по правилам заявки'}, предохранитель ${config.aiBreaker ? `${config.aiBreaker.fails}/${config.aiBreaker.windowMs / 60000}/${config.aiBreaker.offMs / 60000}` : 'выкл'})`)
   if (config.joinOnCallback) m.push(`присоединение перезвонившего менеджера (${config.joinMode === 'refer' ? 'REFER, при сбое мост' : 'мост'})`)
   if (config.holdTone === 'ringback') m.push(`гудки${config.ringbackFile ? '' : ' (файла нет)'}`)
   if (config.clientSynth === 'trial') m.push(`пробный синтез клиентских фраз${clientTrial ? '' : ' — выключен: нет VG_ALLOWED_CALLERS'}`)
@@ -280,6 +283,14 @@ export function newModesLine(config, { aiReady = false, clientTrial = false, int
   }
   if (config.dsEventsUrl) m.push('события обсуждения на сервер (route-event)')
   return m.length ? `новые режимы: ${m.join('; ')}` : null
+}
+
+// Рядок про початок розмови з ШІ (VG_GREETING) — лише коли режим не типовий: оператор бачить, що оголошення про запис немає
+export function greetingLine(config) {
+  if (config.greetingMode !== 'brand') return null
+  return config.answerMode === 'ai' || config.noAnswerMode === 'ai'
+    ? 'приветствие ИИ (VG_GREETING=brand): «Вас вітає компанія Runferry! Чим можу допомогти?» — без вступления 80, без объявления о записи и без «віртуальний помічник»; на прямой вопрос «человек или ИИ» ИИ отвечает честно'
+    : 'VG_GREETING=brand не действует: ИИ выключен (нет VG_ANSWER_MODE=ai / VG_NO_ANSWER_MODE=ai)'
 }
 
 // ---------- головне ----------
@@ -433,7 +444,9 @@ async function main() {
   // Фраза PIN потрібна лише з передзвоном із зовнішніх номерів; «клієнт говорить із ШІ» — лише в режимі ai; фрази
   // приєднання — лише з VG_JOIN_ON_CALLBACK; клієнтські 80/82/83 — лише з VG_ANSWER_MODE=ai, 81 — з приєднанням, 13–17 — з
   // обговоренням, і всі — лише пробним синтезом
+  // VG_GREETING=brand: вступ 80 не грає ніде — не синтезуємо
   const promptNeeded = (k) => (!['busy', 'cbGreeting'].includes(k) || clientTrial) && (k !== 'pin' || externalCallbackOn(config)) && (k !== 'cbClientBusy' || config.noAnswerMode === 'ai' || config.answerMode === 'ai') &&
+    (!['intro', 'introShort'].includes(k) || config.greetingMode !== 'brand') &&
     (!(k in (config.joinPromptTexts || {})) || config.joinOnCallback === true) &&
     (!CLIENT_PROMPT_KEYS.includes(k) || (clientTrial && (k === 'joinClient' ? config.joinOnCallback === true : DS_PROMPT_KEYS.includes(k) ? dsOn : config.answerMode === 'ai')))
   const allPromptKeys = [...Object.keys(config.promptTexts), ...Object.keys(config.joinPromptTexts || {}), ...CLIENT_PROMPT_KEYS]
@@ -527,8 +540,9 @@ async function main() {
           // failedBy — повторна сесія після менеджера, що приєднався й поклав (join), а не після недозвону (dial)
           // afterHours — повний варіант першої фрази й нічні правила; callbackTo / exceptionsOnly / secondLineConfirmed / dsWhy —
           // гілки обговорення (черга B)
-          instructions: buildInstructions({ kind: o.kind, hoursText: hours, category: o.category, transferAllowed: o.transferAllowed, statusDetail: config.aiStatusDetail, note: o.note, v2: o.v2 === true, transferMode: config.aiFirstTransfer, failedBy: o.failedBy, afterHours: o.afterHours === true, callbackTo: o.callbackTo, exceptionsOnly: o.exceptionsOnly === true, secondLineConfirmed: o.secondLineConfirmed === true, dsWhy: o.dsWhy ?? null, needsTerms: o.needsTerms, urgentOnly: o.urgentOnly, resendAllowed: o.resendAllowed, callbackStored: o.callbackStored }),
-          firstMessage: firstMessageFor({ kind: o.kind, variant: o.variant, intro: o.intro === true, note: o.note, v2: o.v2 === true, failedBy: o.failedBy, afterHours: o.afterHours === true, category: o.category, needsTerms: o.needsTerms, announced: o.announced, callbackStored: o.callbackStored }),
+          // greeting — VG_GREETING (сценарій кладе 'brand' у сесію лише в цьому режимі; немає — disclose, як і було)
+          instructions: buildInstructions({ kind: o.kind, hoursText: hours, category: o.category, transferAllowed: o.transferAllowed, statusDetail: config.aiStatusDetail, note: o.note, v2: o.v2 === true, transferMode: config.aiFirstTransfer, failedBy: o.failedBy, afterHours: o.afterHours === true, callbackTo: o.callbackTo, exceptionsOnly: o.exceptionsOnly === true, secondLineConfirmed: o.secondLineConfirmed === true, dsWhy: o.dsWhy ?? null, needsTerms: o.needsTerms, urgentOnly: o.urgentOnly, resendAllowed: o.resendAllowed, callbackStored: o.callbackStored, greeting: o.greeting === 'brand' ? 'brand' : 'disclose' }),
+          firstMessage: firstMessageFor({ kind: o.kind, variant: o.variant, intro: o.intro === true, note: o.note, v2: o.v2 === true, failedBy: o.failedBy, afterHours: o.afterHours === true, category: o.category, needsTerms: o.needsTerms, announced: o.announced, callbackStored: o.callbackStored, greeting: o.greeting === 'brand' ? 'brand' : 'disclose' }),
           // Інструменти цієї сесії: без права з'єднати (неробочий час, ліміт з'єднань) модель transfer_to_manager не бачить
           tools: toolsFor({ transfer: o.transferAllowed, resend: o.resendAllowed }).map((t) => t.name),
         },
@@ -692,6 +706,9 @@ async function main() {
   // (synthPrompts) і ще не встиг — «пробный синтез», а не «нет»
   const modes = newModesLine(config, { aiReady: !!aiFactory, clientTrial, introSynth: !!tts && !config.prompts.intro && promptNeeded('intro') && !!promptText('intro') })
   if (modes) status(modes)
+  if (config.greetingModeBad) warn(`VG_GREETING=${clean(process.env.VG_GREETING, 20)}: неизвестное значение (disclose | brand) — приветствие как раньше (disclose)`)
+  const greetLine = greetingLine(config)
+  if (greetLine) status(greetLine)
   const internal = config.allowedInternal.length ? `внутренние ${config.allowedInternal.join(', ')}` : 'внутренние'
   if (!config.allowedCallers.length) status('ВНИМАНИЕ: список разрешённых звонящих пуст — все внешние звонки получат «занято» и пойдут дальше по сценарию Binotel. Задайте VG_ALLOWED_CALLERS или --allow.')
   status(`разрешены: ${config.allowedCallers.join(', ') || 'никто'} + ${internal} + менеджеры; синтез ${config.ttsEnabled ? 'вкл' : 'выкл'}; поиск ${config.lookupEnabled ? 'вкл' : 'выкл'}${config.genericCardFile ? '; общая карточка есть' : ''}${config.trace ? '; трасса вкл' : ''}`)

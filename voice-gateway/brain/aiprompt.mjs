@@ -10,6 +10,9 @@
 // знати, що це ШІ). Короткого «розмова записується» без мети більше немає ніде. Днём — короткий варіант, уночі — повний
 // (як у 00). Загальна група (VG_MANAGER) — «оператор» (82, AI-CONNECTING, AI-TRANSFER-FAILED); «менеджер» — ведучий у
 // режимі обговорення. Обіцянка передзвону — «вам передзвонять», без імені й строку.
+// Режим VG_GREETING=brand (рішення власника 2026-12-01; типово вимкнено): 80 немає, перша фраза — «Вас вітає компанія
+// Runferry!» без оголошення про запис і без «віртуальний помічник / штучний інтелект» (BRAND_TEXTS, brandFirstMessage);
+// в інструкціях — без «клієнт уже почув про запис» і з правилом чесної відповіді «людина чи ШІ» (HONEST_AI_RULE).
 import { pickRequestsForAi, aiCategory } from './card.mjs'
 
 const SRC = 'runferry-briefs segments-texts-draft 5а (fe08058)' // джерело текстів нижче (у коментарях — id черновика)
@@ -139,6 +142,16 @@ export const LINK_ACCEPTED = 'Запит на повторне надсилан�
 export const CALLBACK_SAVE_FAILED = 'Не вдалося записати передзвін. Будь ласка, зателефонуйте пізніше.'
 export const textsNeedingOwner = ['AI-SELF (plain/notHuman)', 'BUSY-LEGACY', 'AI-TRANSFER-FAILED-JOIN (noted/none)', '83-ai-down-night', 'AI-CALLBACK-8H', 'AI-TERMS-REQUIRED', 'AI-URGENT-CONNECTING', 'AI-LINK-MANAGER', 'AI-LINK-ACCEPTED', 'AI-CALLBACK-SAVE-FAILED']
 
+// Режим VG_GREETING=brand — запит власника 2026-12-01 «прибрати, що ми пишемо розмови і що це віртуальний помічник; одразу
+// "Вас вітає компанія Runferry, чим можу допомогти?"». Тексти — дослівно власника (назва — «Runferry», як у фразах і ключових
+// словах розпізнавання). Повний і короткий варіанти однакові.
+export const BRAND_TEXTS = {
+  // BRAND-GREETING — привітання компанії: відкриває розмову замість 80 / AI-FALLBACK-GREETING
+  greeting: { full: 'Вас вітає компанія Runferry!', short: 'Вас вітає компанія Runferry!' },
+  // BRAND-FIRST — «ШІ одразу» в робочий час (замість AI-FIRST-REQUEST / -GENERAL / -NODATA і запасного привітання)
+  first: { full: 'Вас вітає компанія Runferry! ‖ Чим можу допомогти?', short: 'Вас вітає компанія Runferry! ‖ Чим можу допомогти?' },
+}
+
 const sizeOf = (afterHours) => (afterHours ? 'full' : 'short')
 // Що ШІ каже про сторінку заявки (днём — короткий AI-REQUEST-PAGE) і фраза «друга лінія»
 export const REQUEST_PAGE_TEXT = speakable(AI_TEXTS.requestPage.short)
@@ -164,8 +177,10 @@ const textOf = (key) => (key === 'busyLegacy' ? BUSY_LEGACY : AI_TEXTS[key])
 // busy | transfer_failed | discussion_failed | discussion_unavailable | discussion_after_hours; variant — request | general
 // | nodata (kind first); intro — чи прозвучав вступ 80 (у старому режимі його немає ніколи); afterHours — уночі повний
 // варіант; category — openRequest уночі дає AI-AFTER-HOURS-REQUEST; note — чи записане питання; failedBy — для
-// transfer_failed: dial (з'єднати не вдалося) | join (менеджер, що передзвонив, поклав до з'єднання).
-export function firstMessageFor({ kind = 'busy', variant = 'nodata', intro = false, note = null, v2 = false, failedBy = 'dial', afterHours = false, category = null, needsTerms = false, announced = false, callbackStored = null } = {}) {
+// transfer_failed: dial (з'єднати не вдалося) | join (менеджер, що передзвонив, поклав до з'єднання); greeting —
+// VG_GREETING: disclose (типово, як нижче) | brand (brandFirstMessage).
+export function firstMessageFor({ kind = 'busy', variant = 'nodata', intro = false, note = null, v2 = false, failedBy = 'dial', afterHours = false, category = null, needsTerms = false, announced = false, callbackStored = null, greeting = 'disclose' } = {}) {
+  if (greeting === 'brand') return brandFirstMessage({ kind, variant, note, v2, failedBy, afterHours, category, needsTerms, announced, callbackStored })
   const size = sizeOf(afterHours)
   if (kind !== 'first' && callbackStored === false) return speakable(`${intro || announced ? AI_TEXTS.firstNodata[size] : `${AI_TEXTS.fallbackGreeting[size]} ‖ ${AI_SELF.plain}`} ‖ ${needsTerms ? `${TERMS_REQUIRED} ‖ ` : ''}${CALLBACK_SAVE_FAILED}`)
   const finish = (text) => speakable(`${text}${kind !== 'first' ? ` ‖ ${CALLBACK_PROMISE}` : ''}`)
@@ -183,6 +198,27 @@ export function firstMessageFor({ kind = 'busy', variant = 'nodata', intro = fal
   const head = cut >= 0 ? text.slice(0, cut) : ''
   const tail = cut >= 0 ? text.slice(cut + 1) : text
   return finish(`${AI_TEXTS.fallbackGreeting[size]} ‖ ${/а не людина/.test(head) ? AI_SELF.notHuman : AI_SELF.plain} ‖ ${tail}`)
+}
+
+// VG_GREETING=brand: у першій фразі ні оголошення про запис, ні «віртуальний помічник / штучний інтелект», і людиною ШІ
+// себе не називає. Сесії, які відкривають розмову (до них клієнт нашого голосу ще не чув — 80 у цьому режимі немає):
+// «ШІ одразу», ніч, обговорення без дзвінка ведучому — починаються з BRAND-GREETING (удень «ШІ одразу» — дослівно
+// «Вас вітає компанія Runferry! Чим можу допомогти?»). Після 04 і невдалого набору (busy), фрази 16 (discussion_failed),
+// повторної сесії (transfer_failed) чи якщо ШІ вже говорив (announced) — без привітання: лише зміст гілки (черновик 5а).
+const BRAND_OPENS = ['first', 'after_hours', 'discussion_unavailable', 'discussion_after_hours']
+function brandFirstMessage({ kind, variant, note, v2, failedBy, afterHours, category, needsTerms, announced, callbackStored }) {
+  const size = sizeOf(afterHours)
+  const hello = BRAND_OPENS.includes(kind) && !announced ? `${BRAND_TEXTS.greeting[size]} ‖ ` : ''
+  if (kind !== 'first' && callbackStored === false) return speakable(`${hello}${needsTerms ? `${TERMS_REQUIRED} ‖ ` : ''}${CALLBACK_SAVE_FAILED}`)
+  const finish = (text) => speakable(`${text}${kind !== 'first' ? ` ‖ ${CALLBACK_PROMISE}` : ''}`)
+  // AI-TRANSFER-FAILED / -JOIN і так без розкриття ШІ; привітання тут немає (повторна сесія)
+  if (kind === 'transfer_failed') return finish(failedBy === 'join' ? (note?.question ? TRANSFER_FAILED_JOIN.noted : TRANSFER_FAILED_JOIN.none) : AI_TEXTS[note?.question ? 'transferFailedNoted' : 'transferFailedNone'][size])
+  let text = kind === 'first' ? BRAND_TEXTS.first[size] : textOf(firstKey({ kind, variant, category, v2 }))[size]
+  if (needsTerms && category === 'openRequest') text = text.replace('‖', `‖ ${TERMS_REQUIRED} ‖`)
+  // До першої «‖» — голова фрази: розкриття ШІ («Вам відповідає віртуальний помічник…», «Тепер із вами говорить…») або
+  // привітання BRAND-FIRST. Замість неї — привітання компанії (якщо сесія відкриває розмову) або нічого
+  const cut = text.indexOf('‖')
+  return finish(`${hello}${cut >= 0 ? text.slice(cut + 1) : text}`)
 }
 
 // Інструменти — нейтральна схема JSON Schema; адаптери провайдерів перекладають у свій формат.
@@ -269,9 +305,10 @@ function transferRuleV2({ kind, category, transferMode, exceptionsOnly, conduct,
 // «ШІ одразу»; transferMode — VG_AI_FIRST_TRANSFER (ask | always); failedBy — для transfer_failed: dial | join;
 // afterHours — неробочий час; callbackTo — lead (ведучий обговорення) | group (загальна група); exceptionsOnly — В19
 // (з'єднати лише у винятках); secondLineConfirmed — шлюз знає, що наш співробітник зараз дзвонить клієнтові (pending_call);
-// dsWhy — чому ведучому не дзвонили (pending_call | paused | …). Номер клієнта моделі не передаємо ніколи.
-function buildBaseInstructions({ kind = 'busy', hoursText = '', category = null, transferAllowed = false, statusDetail = 'minimal', note = null, v2 = false, transferMode = 'ask', failedBy = 'dial', afterHours = false, callbackTo = 'group', exceptionsOnly = false, secondLineConfirmed = false, dsWhy = null, conduct = null } = {}) {
-  if (v2) return buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct })
+// dsWhy — чому ведучому не дзвонили (pending_call | paused | …); greeting — VG_GREETING (disclose | brand: правило про
+// запис без «клієнт уже почув» і правило чесної відповіді «людина чи ШІ», recordingNote). Номер клієнта моделі не передаємо ніколи.
+function buildBaseInstructions({ kind = 'busy', hoursText = '', category = null, transferAllowed = false, statusDetail = 'minimal', note = null, v2 = false, transferMode = 'ask', failedBy = 'dial', afterHours = false, callbackTo = 'group', exceptionsOnly = false, secondLineConfirmed = false, dsWhy = null, conduct = null, greeting = 'disclose' } = {}) {
+  if (v2) return buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct, greeting })
   const why = kind === 'after_hours'
     ? `Зараз неробочий час${hoursText ? `: ми працюємо ${hoursText}` : ''}. Співробітники не на зв'язку.`
     : kind === 'transfer_failed'
@@ -310,7 +347,7 @@ function buildBaseInstructions({ kind = 'busy', hoursText = '', category = null,
     '- Обіцяти передзвін, якщо питання не записано: спершу save_question_for_manager.',
     'Небезпека (акумулятор гріється, дим, займання, травма): скажи вимкнути живлення й відійти; при загрозі пожежі чи травмі — телефонувати сто дванадцять. Потім запиши питання з позначкою термінове.',
     '',
-    RECORDING_NOTE,
+    recordingNote(greeting),
     kind === 'transfer_failed' ? 'Будь стислим: коли питання записане, попрощайся і заверши дзвінок.' : 'Розмова — кілька хвилин; коли питання вирішене або записане, попрощайся і заверши дзвінок.',
   ].join('\n')
 }
@@ -341,6 +378,11 @@ export function buildInstructions(options = {}) {
 
 // Про запис клієнт почув на початку дзвінка (80 або AI-FALLBACK-GREETING) — з метою; сам модель про запис не каже
 const RECORDING_NOTE = 'Про запис розмови клієнт уже почув на початку дзвінка. Сам про запис не говори; спитають — ми записуємо розмову, щоб точно опрацювати звернення й контролювати якість обслуговування.'
+// VG_GREETING=brand: на початку дзвінка клієнт не чув ні про запис, ні що це ШІ (рішення власника 2026-12-01). Те саме правило
+// без «клієнт уже почув»: сам про запис не каже, на пряме питання — правда. І правило чесної відповіді «людина чи ШІ»
+export const RECORDING_NOTE_BRAND = 'Сам про запис розмови не говори; спитають — ми записуємо розмову, щоб точно опрацювати звернення й контролювати якість обслуговування.'
+export const HONEST_AI_RULE = 'Якщо клієнт прямо запитує, чи говорить він з людиною, роботом або ШІ, чесно відповідай, що ти віртуальний помічник компанії Runferry — штучний інтелект, а не людина. Ніколи не стверджуй, що ти людина.'
+const recordingNote = (greeting) => (greeting === 'brand' ? `${RECORDING_NOTE_BRAND}\n${HONEST_AI_RULE}` : RECORDING_NOTE)
 
 // Повторна сесія (transfer_failed): що сталося — не з'єднали (dial) чи менеджер приєднався й поклав (join); уночі — ще
 // й що зараз неробочий час (сесія вже не after_hours, а контекст не має губитися)
@@ -360,7 +402,7 @@ function dsWhyText({ kind, hoursText, dsWhy }) {
   return `${DS_WHO} З'єднати з цим менеджером зараз не вийде — йому не дзвонили${extra}. Не кажи, що менеджер «не може відповісти» чи «зайнятий»: цього ми не знаємо. Передзвін уже поставлено. Запиши, що передати (save_question_for_manager).`
 }
 
-function buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct }) {
+function buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct, greeting }) {
   const why = isDs(kind)
     ? dsWhyText({ kind, hoursText, dsWhy })
     : kind === 'after_hours'
@@ -411,7 +453,7 @@ function buildInstructionsV2({ kind, hoursText, category, transferAllowed, statu
     '- Обіцяти передзвін, якщо питання не записано і передзвін не поставлено: спершу save_question_for_manager.',
     'Небезпека (акумулятор гріється, дим, займання, травма): скажи вимкнути живлення й відійти; при загрозі пожежі чи травмі — телефонувати сто дванадцять. Потім запиши питання з позначкою термінове.',
     '',
-    RECORDING_NOTE,
+    recordingNote(greeting),
     kind === 'transfer_failed' ? 'Будь стислим: коли питання записане, попрощайся і заверши дзвінок.' : 'Розмова — кілька хвилин; коли питання вирішене або записане, попрощайся і заверши дзвінок.',
   ].join('\n')
 }

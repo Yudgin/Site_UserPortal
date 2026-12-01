@@ -91,6 +91,9 @@
 // не піднявся, запобіжник: там 80, потім 82 замість старого 04-short), уночі повний варіант (prompts.intro), днём короткий
 // (prompts.introShort), як у 00; у ньому оголошення про запис з метою. Поки 80 не догра — ні з'єднання з людиною (REFER
 // чекає його кінця, фаза xferWait), ні мови ШІ. Не прозвучав — перші слова ШІ AI-FALLBACK-GREETING (aiprompt.mjs).
+// VG_GREETING=brand (config.greetingMode, рішення власника 2026-12-01): 80 не граємо зовсім, і всі ці блокування (intro_failed,
+// recording_notice_missing, заборона переводу / приєднання / набору після 82) не діють — розмову відкриває ШІ фразою «Вас вітає
+// компанія Runferry!» (у сесію — greeting 'brand'); гілки без ШІ (82, 83, 13–17) починаються без привітання.
 //
 // ОБГОВОРЕННЯ (черга B, VG_DS_SOURCE; route.mjs). Після 80 фаза route чекає ще й обговорення: test — VG_DS_TEST; calls —
 // останні дзвінки головної відкритої заявки (appCalls, бюджет dsCallsBudgetMs, не встигли — «обговорення немає»); field /
@@ -389,6 +392,9 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   let intro = 'none'
   let aiDownRound = false
   let aiDownPlay = null
+  // VG_GREETING=brand: вступу 80 немає зовсім, тож «80 дограно» не потрібне ні для мови ШІ, ні для з'єднання з людиною
+  const brandGreeting = config.greetingMode === 'brand'
+  const noticeOk = () => brandGreeting || intro === 'done'
   // Приєднання менеджера, що передзвонив: join — поточне (або останнє) {call, key, group, fromPhase, at, mode, state,
   // result, client, mgr, q, qFile, entryDone, marks}; joinsCount — скільки разів приєднували за дзвінок
   let join = null
@@ -526,11 +532,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     greeting = 'off' // старе привітання в цьому режимі не звучить ніколи (і коли нога A стане готова вже після рішення)
     route = { branch: null, why: null, dataMs: null, decidedBy: null }
     mark('route')
-    say('принят, режим «ИИ сразу»')
+    say(`принят, режим «ИИ сразу»${brandGreeting ? ' (без вступления 80 — приветствие от компании)' : ''}`)
     cardP = prepareCard({ synth: false }) // картку синтезуємо, лише коли справді дзвонитимемо менеджеру
     infoP.then(() => maybeDecide())
     loadDiscussion()
-    intro = pickVariant('intro') ? 'wait' : 'none'
+    intro = !brandGreeting && pickVariant('intro') ? 'wait' : 'none'
     // без вступу дані чекаємо AI_INFO_WAIT_MS від відповіді (з дзвінками заявки — ще їх бюджет)
     if (intro === 'none') later('routeData', AI_INFO_WAIT_MS + (dsOn && ['calls', 'auto'].includes(config.dsSource) ? Math.max(0, Number(config.dsCallsBudgetMs ?? 600) || 0) : 0), () => decide('timeout'))
     later('routeCap', ROUTE_CAP_MS, () => (intro === 'playing' || intro === 'wait' ? introFailedClosed() : decide('cap')))
@@ -607,11 +613,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       dsWhy = 'timeout'
     }
     const lead = ds?.lead ?? null
-    // Запобіжник і відсутній провайдер теж проходять 80; уночі людям не дзвонимо.
+    // Запобіжник і відсутній провайдер теж проходять 80 (у режимі brand 80 немає — одразу далі); уночі людям не дзвонимо.
     if (!firstOn() && (!ds || breaker?.open)) {
       route.branch = 'classic'
       route.why = breaker?.open && aiReady() ? 'breaker' : 'no_ai'
-      if (intro !== 'done') return introFailedClosed()
+      if (!noticeOk()) return introFailedClosed()
       if (nightNow() && config.aiAfterHours !== false) {
         if (ds) dsCallbackTarget()
         savePending()
@@ -619,8 +625,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       }
       return aiDownConnect(route.why)
     }
-    // Без 80 клієнт спершу має почути AI-FALLBACK-GREETING; прямий набір ведучого не починаємо.
-    if (ds && intro !== 'done') {
+    // Без 80 клієнт спершу має почути AI-FALLBACK-GREETING; прямий набір ведучого не починаємо (brand — 80 не потрібен).
+    if (ds && !noticeOk()) {
       route.branch = nightNow() ? 'discussion_after_hours' : 'discussion_unavailable'
       route.why = 'recording_notice_missing'
       dsCallbackTarget()
@@ -1094,7 +1100,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   function maybeGreeting() {
     if (phase === 'pin' || greeting !== 'none' || legA.down || !legReady(legA) || clientBusy()) return
     // «ШІ одразу» по-старому (запобіжник / ШІ не готовий): перша фраза — теж 80 (оголошення про запис з метою), потім 82
-    const intro80 = !callback && config.answerMode === 'ai' && route?.branch === 'classic' ? pickVariant('intro') : null
+    // (VG_GREETING=brand — 80 не граємо ніде)
+    const intro80 = !callback && !brandGreeting && config.answerMode === 'ai' && route?.branch === 'classic' ? pickVariant('intro') : null
     if (intro80) greetIntro = true
     const file = callback ? prompt('cbConnecting') : intro80 || config.greetingFile
     if (!file) {
@@ -1741,7 +1748,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   const urgentLead = () => config.afterHoursUrgentTo ? resolveLead({ ds: { snapshotKey: config.afterHoursUrgentTo }, config, managers }) : null
   const aiUrgentOnly = () => nightNow() && !!urgentLead()?.uri && !!urgentLead()?.group
   const aiTransferAllowed = () => (aiUrgentOnly() || aiKindTransfers(aiInfo?.sessionKind)) &&
-    aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && !!config.managerUri && (!aiAfterHours() || aiUrgentOnly()) && (!v2 || intro === 'done')
+    aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && !!config.managerUri && (!aiAfterHours() || aiUrgentOnly()) && (!v2 || noticeOk())
   // В19: у discussion_unavailable без VG_DS_AI_TRANSFER — з'єднати лише у винятках
   const aiExceptionsOnly = () => aiInfo?.sessionKind === 'discussion_unavailable' && !(Number(config.dsAiTransfer) > 0)
 
@@ -1776,6 +1783,9 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         // «ШІ одразу»: нові тексти й правила (v2), варіант першої фрази, чи прозвучав вступ 80; черга B — куди перезвін (lead |
         // group), В19 (з'єднати лише у винятках), «друга лінія» підтверджена (pending_call), чому ведучому не дзвонили
         ...(v2 ? { v2: true, variant: aiInfo.variant ?? null, intro: intro === 'done', callbackTo: callbackTo(), exceptionsOnly: aiExceptionsOnly(), secondLineConfirmed: ds?.kind === 'pending', dsWhy: route?.why ?? null } : {}),
+        // VG_GREETING=brand — перша фраза «Вас вітає компанія Runferry!» без розкриття ШІ й запису, інструкції без «клієнт уже
+        // почув про запис» і з правилом чесної відповіді (aiprompt.mjs); типово ключа немає — усе як було
+        ...(brandGreeting ? { greeting: 'brand' } : {}),
         // повторна сесія: чому не з'єднали — dial (ніхто не взяв) чи join (менеджер, що передзвонив, поклав до з'єднання:
         // «з'єднати не вдалося» й «пропущений дзвінок» були б неправдою)
         ...(kind === 'transfer_failed' ? { failedBy: aiInfo.failedBy || 'dial' } : {}),
@@ -1783,6 +1793,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         onSpeaking: () => {
           const rec = aiInfo?.sessions.find((x) => x.s === sess)
           if (rec) rec.spoke = true
+          // перший звук ШІ клієнту (мс від вхідного, лише перший раз): answer → aiSpoke — скільки клієнт чекав у тиші
+          mark('aiSpoke')
           if (holdOn && phase === 'ai' && aiS === sess) {
             holdOn = false
             send({ cmd: 'stop', call: A })
@@ -1975,8 +1987,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // менеджера (повтори, картка з питанням клієнта, якщо записане, «1», REFER); поки дзвонимо — утримання / гудки. Не
   // взяв — далі за режимом (busy: «лінія зайнята» — тепер правда, бо набір був).
   function aiDownConnect(why) {
-    // Перший шматок аудіо ШІ не доводить, що мета запису вже прозвучала повністю.
-    if (v2 && intro !== 'done') return introFailedClosed()
+    // Перший шматок аудіо ШІ не доводить, що мета запису вже прозвучала повністю (brand — 80 немає, набір можна).
+    if (v2 && !noticeOk()) return introFailedClosed()
     say(`ИИ недоступен (${why}) — менеджеру ещё не звонили: «соединяем» и набор менеджера`)
     mark('aiDownConnect')
     aiDownRound = true
@@ -2031,7 +2043,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // набір із повторами, утримання, картка з питанням клієнта, «1», REFER/Replaces. Не вийшло — aiTransferFailed.
   function aiTransfer() {
     if (legA.down || legA.gone) return aiClientGone() // клієнт уже поклав — менеджеру не дзвонимо
-    if (v2 && intro !== 'done') return introFailedClosed()
+    if (v2 && !noticeOk()) return introFailedClosed()
     aiInfo.transfers++
     aiInfo.state = 'done'
     // підтвердження першого раунду — лише раз (наступні з'єднання на запит ШІ його не затирають)
@@ -2131,7 +2143,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // «1», REFER, міст) або приєднання триває; null — ні те, ні те.
   function joinableFor(group) {
     if (done || callback || !group?.length || legA.down || legA.gone) return null
-    if (v2 && intro !== 'done') return null
+    if (v2 && !noticeOk()) return null
     const inGroup = (k) => group.includes(k)
     const mine = mgrGroup.some(inGroup)
     if (join && !join.result) return join.group.some(inGroup) || mine ? { status: 'busy' } : null
@@ -2370,7 +2382,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     for (const k of JOIN_TIMERS) cancel(k)
     if (legA.down) return joinClientGone()
     if (!bAlive()) return joinManagerGone('join_hangup')
-    if ((v2 && intro !== 'done') || (greetIntro && greeting !== 'done')) return introFailedClosed()
+    if ((v2 && !noticeOk()) || (greetIntro && greeting !== 'done')) return introFailedClosed()
     if (by === 'cap') err('join', 'phrases cap')
     join.state = 'connecting'
     if (join.mode === 'refer' && legA.confirmed && legB.confirmed) {
@@ -3034,6 +3046,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       errors,
       // «ШІ одразу» і приєднання — лише коли були (рядок журналу старого режиму — без змін)
       ...(route ? { route: { ...route } } : {}),
+      // VG_GREETING=brand — лише коли режим справді діяв у дзвінку (фаза route або сесія ШІ): без 80 і без оголошення про запис
+      ...(brandGreeting && !callback && (v2 || aiInfo) ? { greeting: 'brand' } : {}),
       ...(join ? { join: joinInfo() } : {}),
       // обговорення (лише з VG_DS_SOURCE): вид, джерело, вік, ключ ведучого (мобільний — маскою), фраза, підсумок, події
       ...(dsOn && route ? { ds: { ...(dsJournal(ds, ds?.lead, clock.now(), ds ? null : dsWhy) || {}), ...(dsPhrase ? { phrase: dsPhrase } : {}), ...(dsResult ? { result: dsResult } : {}), ...(dsServed ? { served: true } : {}), ...(routeSent.length ? { events: [...routeSent] } : {}) } } : {}),

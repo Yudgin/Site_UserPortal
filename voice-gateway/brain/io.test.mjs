@@ -783,3 +783,54 @@ test('gateway: клієнтські фрази 80–83 потрапляють у
   assert.doesNotMatch(d.missing, /соединяю» менеджеру|\(81\)/, `без приєднання: ${d.missing}`)
   assert.match(d.missing, /вступление 80/)
 })
+
+// VG_GREETING=brand (рішення власника 2026-12-01): у банері — окремий рядок «приветствие ИИ», вступ 80 не синтезуємо (його
+// не грає жодна гілка), 82/83 — як і раніше; невідоме значення — попередження і типовий disclose. Підроблений рушій, --local.
+test('gateway: VG_GREETING=brand — рядок «приветствие ИИ» у банері, вступ 80 не синтезуємо; невідоме значення — попередження і disclose', async () => {
+  const dir = tmpDir()
+  const fakeJs = path.join(dir, 'fake-engine.mjs')
+  fs.writeFileSync(fakeJs, `
+    import { createInterface } from 'node:readline'
+    const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+    out({ ev: 'ready', dtmf: true, record: true })
+    createInterface({ input: process.stdin }).on('line', (l) => {
+      const c = JSON.parse(l)
+      if (c.cmd === 'local') out({ ev: 'reg', code: 200, reason: 'local', active: true, local: true })
+      if (c.cmd === 'quit') setTimeout(() => process.exit(0), 20)
+    })
+  `)
+  const fakeSh = path.join(dir, 'fake-engine.sh')
+  fs.writeFileSync(fakeSh, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeJs)}\n`)
+  fs.chmodSync(fakeSh, 0o755)
+  const wav = path.join(dir, 'p.wav')
+  fs.writeFileSync(wav, wavFromPcm16(Buffer.alloc(1600)))
+  const gwPath = fileURLToPath(new URL('./gateway.mjs', import.meta.url))
+  let n = 0
+  const run = (extra) => new Promise((resolve) => {
+    n++
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^VG_|^BINOTEL_/.test(k))),
+      VG_GREETING_WAV: wav, VG_HOLD_WAV: wav, VG_DATA_DIR: path.join(dir, `data${n}`), VG_CACHE_DIR: path.join(dir, `cache${n}`), VG_ANSWER_MODE: 'ai', VG_NO_ANSWER_MODE: 'ai', VG_ALLOWED_CALLERS: '+380500000001', VG_CLIENT_SYNTH: 'trial', ...extra }
+    const gw = spawn(process.execPath, [gwPath, '--local', '--manager', 'sip:907@127.0.0.1:5094', '--engine', fakeSh, '--no-tts', '--no-lookup'], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    gw.stdout.on('data', (b) => { out += b })
+    gw.stderr.on('data', (b) => { out += b })
+    const t = setTimeout(() => gw.kill('SIGTERM'), 1500)
+    gw.on('exit', (code) => { clearTimeout(t); resolve({ code, out, missing: (out.match(/синтез выключен — нет фраз: ([^\n]*)/) || [])[1] || '' }) })
+  })
+  const a = await run({ VG_GREETING: 'brand' })
+  assert.equal(a.code, 0, a.out)
+  assert.match(a.out, /приветствие ИИ \(VG_GREETING=brand\): «Вас вітає компанія Runferry! Чим можу допомогти\?» — без вступления 80, без объявления о записи/)
+  assert.match(a.out, /ИИ сразу \(ИИ не готов — по-старому\) \(вступление не играется — VG_GREETING=brand,/)
+  assert.doesNotMatch(a.missing, /вступление 80/, `brand: ${a.missing}`)
+  assert.match(a.missing, /\(82[,)]/, `brand: 82 нужна, как и раньше: ${a.missing}`)
+  assert.match(a.missing, /\(83\)/)
+  assert.doesNotMatch(a.out, /VG_GREETING=.*неизвестное значение/)
+  const b = await run({ VG_GREETING: 'brnd' })
+  assert.equal(b.code, 0, b.out)
+  assert.match(b.out, /VG_GREETING=brnd: неизвестное значение \(disclose \| brand\) — приветствие как раньше \(disclose\)/)
+  assert.doesNotMatch(b.out, /приветствие ИИ \(VG_GREETING=brand\)/)
+  assert.match(b.missing, /вступление 80/)
+  const c = await run({})
+  assert.doesNotMatch(c.out, /VG_GREETING|приветствие ИИ/, 'типово банер без нового рядка')
+  assert.match(c.missing, /вступление 80/)
+})
