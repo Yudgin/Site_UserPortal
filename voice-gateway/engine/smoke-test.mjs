@@ -756,7 +756,7 @@ await step('6. quit: рушій виходить з кодом 0, stdout — л�
   assert(eng.garbage.length === 0, `сміття у stdout: ${eng.garbage.length}`)
 })
 
-await step('7. register через фальшивий реєстратор 127.0.0.1:5096: digest, 503 на dial, зняття реєстрації, пароль не в логах', async () => {
+await step('7. register через фальшивий реєстратор 127.0.0.1:5096: digest, фіксовані порти SIP/RTP, 503 на dial, зняття реєстрації, пароль не в логах', async () => {
   const fake = udpEndpoint(5096)
   await fake.ready
   const realm = 'binotel-test'
@@ -794,13 +794,22 @@ await step('7. register через фальшивий реєстратор 127.0
   }
   const e2 = startEngine('engine-register')
   await e2.wait((e) => e.ev === 'ready', 3000, 'ready')
-  e2.send({ cmd: 'register', server: '127.0.0.1:5096', user: '901', password: TEST_PW, expires: 120 })
+  // неправильні порти — помилка ще до облікового запису (і без пароля в тексті помилки)
+  for (const [bad, msg] of [[{ port: 70000 }, 'bad port'], [{ rtp_port: 80 }, 'bad rtp_port'], [{ rtp_range: 20 }, 'bad rtp_range']]) {
+    e2.send({ cmd: 'register', server: '127.0.0.1:5096', user: '901', password: TEST_PW, expires: 120, ...bad })
+    const er = await e2.wait((e) => e.ev === 'error' && e.cmd === 'register', 3000, `error ${msg}`)
+    assert(String(er.msg).startsWith(msg), `register ${JSON.stringify(bad)}: ${er.msg}`)
+  }
+  // фіксовані порти (VPS із ufw): SIP із 5098, RTP у 31000…31021
+  e2.send({ cmd: 'register', server: '127.0.0.1:5096', user: '901', password: TEST_PW, expires: 120, port: 5098, rtp_port: 31000, rtp_range: 20 })
   const reg = await e2.wait((e) => e.ev === 'reg' && e.active, 6000, 'reg active')
   assert(reg.code === 200, `reg code ${reg.code}`)
   assert(seen.challenged >= 1 && seen.authOk >= 1 && seen.authBad === 0, `digest: ${JSON.stringify(seen)}`)
   const regReq = fake.msgs.find((m) => /^REGISTER /.test(m.s)).s
   say(`  ${firstLine(regReq)} | ${hdr(regReq, 'Contact')}`)
   assert(firstLine(regReq).startsWith('REGISTER sip:127.0.0.1:5096;transport=udp '), 'Request-URI REGISTER')
+  const regFrom = fake.msgs.find((m) => /^REGISTER /.test(m.s)).rinfo.port
+  assert(regFrom === 5098 && /:5098[;>]/.test(hdr(regReq, 'Contact') || ''), `SIP-порт: з ${regFrom}, Contact ${hdr(regReq, 'Contact')}`)
   e2.send({ cmd: 'dial', ref: 'mgr-503', uri: 'sip:907@127.0.0.1:5096;transport=udp' })
   const d = await e2.wait((e) => e.ev === 'dialing' && e.ref === 'mgr-503', 3000, 'dialing')
   const st = await e2.wait((e) => e.ev === 'state' && e.call === d.call && e.state === 'DISCONNECTED', 5000, 'DISCONNECTED 503')
@@ -811,6 +820,8 @@ await step('7. register через фальшивий реєстратор 127.0
   assert(/<sip:127\.0\.0\.1:5096;transport=udp;lr>/.test(hdr(seen.invite, 'Route') || ''), 'Route outbound proxy')
   assert(/PCMA/.test(seen.invite) && !/ speex| G722| opus/i.test(seen.invite.split('m=audio')[1] || ''), 'SDP: лише PCMA/PCMU')
   say(`  SDP m=: ${(seen.invite.match(/^m=audio.*$/m) || [''])[0]}`)
+  const rtp = Number((seen.invite.match(/^m=audio (\d+) /m) || [])[1])
+  assert(rtp >= 31000 && rtp <= 31020 && rtp % 2 === 0, `RTP-порт у SDP ${rtp} поза 31000…31020`)
   e2.send({ cmd: 'quit' })
   await e2.wait((e) => e.ev === 'reg' && e.active === false, 5000, 'reg inactive (зняття)')
   const r = await Promise.race([e2.exited, sleep(8000).then(() => null)])

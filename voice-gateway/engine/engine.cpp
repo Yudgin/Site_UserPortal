@@ -1297,6 +1297,16 @@ static void cmdRegister(const JObj &o) {
     return emitError("register", 0, "", "bad expires");
   std::string trust;
   if (has(o, "trust") && !getStr(o, "trust", trust)) return emitError("register", 0, "", "bad trust (comma-separated IPs)");
+  // Фіксовані порти (VPS із ufw: правила лише для них і лише з адрес Binotel). Немає — як раніше: SIP на випадковому
+  // порту, RTP від 4000 без межі. rtp_range — ширина діапазону від rtp_port (RTP + RTCP — пара портів на ногу).
+  long long sipPort = 0, rtpPort = 0, rtpRange = 0;
+  if (has(o, "port") && (!getInt(o, "port", sipPort) || sipPort < 1 || sipPort > 65535))
+    return emitError("register", 0, "", "bad port");
+  if (has(o, "rtp_port") && (!getInt(o, "rtp_port", rtpPort) || rtpPort < 1024 || rtpPort > 65534))
+    return emitError("register", 0, "", "bad rtp_port");
+  if (has(o, "rtp_range") &&
+      (!rtpPort || !getInt(o, "rtp_range", rtpRange) || rtpRange < 4 || rtpPort + rtpRange > 65535))
+    return emitError("register", 0, "", "bad rtp_range (needs rtp_port)");
   g_trusted.clear();
   trustResolve(hostOf(server));
   for (size_t i = 0; i < trust.size();) {
@@ -1308,7 +1318,7 @@ static void cmdRegister(const JObj &o) {
   }
   try {
     TransportConfig tc;
-    tc.port = 0;  // випадковий локальний порт
+    tc.port = (unsigned)sipPort;  // 0 — випадковий локальний порт
     TransportId tid = g_ep->transportCreate(PJSIP_TRANSPORT_UDP, tc);
 
     AccountConfig ac;
@@ -1322,6 +1332,10 @@ static void cmdRegister(const JObj &o) {
     ac.natConfig.contactRewriteUse = PJ_TRUE;
     ac.natConfig.viaRewriteUse = PJ_TRUE;
     ac.natConfig.sipOutboundUse = PJ_TRUE;
+    if (rtpPort) {
+      ac.mediaConfig.transportConfig.port = (unsigned)rtpPort;
+      ac.mediaConfig.transportConfig.portRange = (unsigned)rtpRange;  // 0 — без межі
+    }
     std::fill(password.begin(), password.end(), '\0');
 
     GwAccount *acc = new GwAccount();
@@ -1333,7 +1347,9 @@ static void cmdRegister(const JObj &o) {
     }
     g_acc = acc;
     g_realMode = true;
-    logf("account sip:%s@%s created, registering (expires %lld)", user.c_str(), server.c_str(), expires);
+    logf("account sip:%s@%s created, registering (expires %lld, sip port %s, rtp %s)", user.c_str(), server.c_str(),
+         expires, sipPort ? std::to_string(sipPort).c_str() : "auto",
+         rtpPort ? (std::to_string(rtpPort) + (rtpRange ? "+" + std::to_string(rtpRange) : "")).c_str() : "auto");
   } catch (Error &e) {
     std::fill(password.begin(), password.end(), '\0');
     emitError("register", 0, "", e.reason.empty() ? e.info() : e.reason);

@@ -1,0 +1,55 @@
+# Голосовой шлюз Binotel (линия 901) — служба на VPS. Ставит voice-gateway/deploy/install.sh,
+# обновляет voice-gateway/deploy/update.sh <ref>; настройки — /etc/runferry-voice-gateway/voice-gateway.env.
+# Подробно — раздел «Запуск на VPS» в voice-gateway/README.md.
+[Unit]
+Description=Runferry voice gateway (Binotel line 901)
+Documentation=https://github.com/Yudgin/Site_UserPortal/blob/main/voice-gateway/README.md
+Wants=network-online.target
+After=network-online.target
+# Не сдаваться: шлюз без сети при загрузке (Secret Manager недоступен) выходит с кодом 2 — пусть пробует снова
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=voicegw
+Group=voicegw
+WorkingDirectory=/opt/runferry-voice-gateway/app
+EnvironmentFile=/etc/runferry-voice-gateway/voice-gateway.env
+Environment=HOME=/var/lib/runferry-voice-gateway
+# Время в строках шлюза — киевское (журнал systemd пишет своё время сервера, UTC)
+Environment=TZ=Europe/Kyiv
+ExecStart=/opt/node/bin/node voice-gateway/brain/gateway.mjs
+# SIGTERM — только мозгу (главному процессу): он кладёт звонки, снимает регистрацию и гасит движок командой quit.
+# Движок отдельного сигнала не получает; кто не вышел за TimeoutStopSec — SIGKILL.
+KillMode=mixed
+TimeoutStopSec=20
+Restart=always
+RestartSec=5
+SyslogIdentifier=voice-gateway
+StateDirectory=runferry-voice-gateway
+StateDirectoryMode=0700
+UMask=0077
+MemoryMax=1G
+
+# Защита: шлюз пишет только в /var/lib/runferry-voice-gateway (данные, кеш фраз), остальное — только чтение
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

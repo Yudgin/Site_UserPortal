@@ -20,7 +20,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
 import { Writable } from 'node:stream'
-import { loadConfig, extUri, isOff, NO_ANSWER_MODES, CLIENT_PROMPT_KEYS, DS_PROMPT_KEYS } from './config.mjs'
+import { loadConfig, extUri, isOff, portsError, NO_ANSWER_MODES, CLIENT_PROMPT_KEYS, DS_PROMPT_KEYS } from './config.mjs'
 import { startEngine } from './engine.mjs'
 import { createDispatcher, callerAllowed, managerCaller, externalCallbackOn, maskNumber } from './flow.mjs'
 import { makeCallbackStore, resolveManagers, isInternalKey, partyKey, managerGroupOf, strictPhone } from './callbacks.mjs'
@@ -150,6 +150,25 @@ export function makePrompter({ input = process.stdin, output = process.stdout } 
 // Секрет лінії з Secret Manager: JSON {server?, user, password}. Помилки — лише фіксованими словами:
 // повідомлення JSON.parse у Node містить сам текст, тобто пароль.
 const SERVER_RE = /^[A-Za-z0-9.-]+(:\d{1,5})?$/
+
+// Команда реєстрації лінії для рушія: порти — лише якщо задані (VG_SIP_PORT, VG_RTP_PORT, VG_RTP_PORT_RANGE)
+export function registerCommand(line, config) {
+  return {
+    cmd: 'register',
+    server: line.server,
+    user: line.user,
+    password: line.password,
+    expires: config.sipExpires,
+    ...(config.sipTrust ? { trust: config.sipTrust } : {}),
+    ...(config.sipPort ? { port: config.sipPort } : {}),
+    ...(config.rtpPort ? { rtp_port: config.rtpPort } : {}),
+    ...(config.rtpPort && config.rtpPortRange ? { rtp_range: config.rtpPortRange } : {}),
+  }
+}
+const portsNote = (c) => (c.sipPort || c.rtpPort
+  ? ` (SIP-порт ${c.sipPort || 'случайный'}, RTP ${c.rtpPort ? `${c.rtpPort}${c.rtpPortRange ? `–${c.rtpPort + c.rtpPortRange + 1}` : '+'}` : 'от 4000'})`
+  : '')
+
 export function parseLineSecret(raw, defaultServer) {
   let j
   try {
@@ -292,6 +311,11 @@ async function main() {
   }
   if ((config.noAnswerMode === 'ai' || config.answerMode === 'ai') && config.workHoursError) {
     process.stdout.write(`${config.workHoursError}\n`)
+    process.exit(2)
+  }
+  const portErr = args.local ? null : portsError(config)
+  if (portErr) {
+    process.stdout.write(`${portErr}\n`)
     process.exit(2)
   }
   if (args.managers != null) config.managersSpec = args.managers
@@ -803,8 +827,8 @@ async function main() {
             eng.send({ cmd: 'local', bind, port, user })
             status(`локальный режим: sip:${user}@${bind}:${port}, жду звонков`)
           } else {
-            eng.send({ cmd: 'register', server: line.server, user: line.user, password: line.password, expires: config.sipExpires, ...(config.sipTrust ? { trust: config.sipTrust } : {}) })
-            status(`регистрирую линию ${line.user} на ${line.server}…`)
+            eng.send(registerCommand(line, config))
+            status(`регистрирую линию ${line.user} на ${line.server}${portsNote(config)}…`)
           }
           break
         case 'reg': {

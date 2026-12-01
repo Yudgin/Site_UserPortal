@@ -1,6 +1,7 @@
 // Модулі з I/O на підробках: синтез (fetch), Secret Manager, журнал, процес рушія (node-скрипт замість sip-engine).
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,8 +10,8 @@ import { makeTokenSource, accessSecret } from './gcp.mjs'
 import { makeJournal } from './journal.mjs'
 import { startEngine, redact, redactEvent } from './engine.mjs'
 import { makeDailyLog, pruneOld, pruneGatewayData, ensurePrivateDir, makeVoicemailPath, ensureBeep, BEEP_NAME, repairWavHeader, repairVoicemailHeaders, findGitRoot } from './storage.mjs'
-import { parseLineSecret, clean, makePrompter, summary, parseArgs } from './gateway.mjs'
-import { loadConfig, extUri, isOff, defaultDataDir, GATEWAY_DIR, PROMPT_TEXTS, PROMPT_ENV } from './config.mjs'
+import { parseLineSecret, clean, makePrompter, summary, parseArgs, registerCommand } from './gateway.mjs'
+import { loadConfig, extUri, isOff, defaultDataDir, GATEWAY_DIR, PROMPT_TEXTS, PROMPT_ENV, portsError } from './config.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -93,14 +94,14 @@ test('tts: 422 → повтор без language_code; 401 — помилка б�
 
 test('gcp: токен із метаданих GCE, інакше gcloud; секрет base64 → рядок', async () => {
   const meta = fakeFetch([{ status: 200, json: { access_token: 'ya29.meta', expires_in: 3599 } }])
-  const ts = makeTokenSource({ fetchImpl: meta, exec: async () => { throw new Error('must not call gcloud') } })
+  const ts = makeTokenSource({ env: {}, fetchImpl: meta, exec: async () => { throw new Error('must not call gcloud') } })
   assert.equal(await ts(), 'ya29.meta')
   assert.equal(await ts(), 'ya29.meta') // з кешу
   assert.equal(meta.calls.length, 1)
   assert.equal(meta.calls[0].init.headers['Metadata-Flavor'], 'Google')
 
   let execArgs = null
-  const ts2 = makeTokenSource({ fetchImpl: fakeFetch([new Error('ENOTFOUND')]), exec: async (cmd, args) => { execArgs = [cmd, ...args]; return 'ya29.adc' } })
+  const ts2 = makeTokenSource({ env: {}, fetchImpl: fakeFetch([new Error('ENOTFOUND')]), exec: async (cmd, args) => { execArgs = [cmd, ...args]; return 'ya29.adc' } })
   assert.equal(await ts2(), 'ya29.adc')
   assert.deepEqual(execArgs, ['gcloud', 'auth', 'application-default', 'print-access-token'])
 
@@ -110,6 +111,64 @@ test('gcp: токен із метаданих GCE, інакше gcloud; секр
   assert.equal(sm.calls[0].url, 'https://secretmanager.googleapis.com/v1/projects/droidmaps-runferry/secrets/elevenlabs-api-key/versions/latest:access')
   assert.equal(sm.calls[0].init.headers.Authorization, 'Bearer tok')
   await assert.rejects(accessSecret({ project: 'p', name: 's', getAccessToken: async () => 't', fetchImpl: fakeFetch([{ status: 403 }]) }), /HTTP 403/)
+})
+
+test('gcp: ключ сервісного акаунта (GOOGLE_APPLICATION_CREDENTIALS) → підписаний JWT → токен; метадані й gcloud не чіпаємо', async () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const file = path.join(tmpDir(), 'sa.json')
+  const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' })
+  fs.writeFileSync(file, JSON.stringify({ type: 'service_account', client_email: 'vg@p.iam.gserviceaccount.com', private_key_id: 'kid1', private_key: PEM, token_uri: 'https://evil.example/token' }), { mode: 0o600 })
+  const calls = []
+  let t = 1_800_000_000_000
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init })
+    const form = new URLSearchParams(init.body)
+    assert.equal(form.get('grant_type'), 'urn:ietf:params:oauth:grant-type:jwt-bearer')
+    const [h, c, sig] = form.get('assertion').split('.')
+    assert.ok(crypto.verify('RSA-SHA256', Buffer.from(`${h}.${c}`), publicKey, Buffer.from(sig, 'base64url')), 'підпис JWT')
+    assert.deepEqual(JSON.parse(Buffer.from(h, 'base64url')), { alg: 'RS256', typ: 'JWT', kid: 'kid1' })
+    const claims = JSON.parse(Buffer.from(c, 'base64url'))
+    assert.equal(claims.iss, 'vg@p.iam.gserviceaccount.com')
+    assert.equal(claims.aud, 'https://oauth2.googleapis.com/token')
+    assert.equal(claims.scope, 'https://www.googleapis.com/auth/cloud-platform')
+    assert.equal(claims.iat, Math.floor(t / 1000))
+    assert.equal(claims.exp - claims.iat, 3600)
+    return { ok: true, status: 200, json: async () => ({ access_token: `ya29.sa${calls.length}`, expires_in: 3599 }) }
+  }
+  const noGcloud = async () => { throw new Error('must not call gcloud') }
+  const ts = makeTokenSource({ env: { GOOGLE_APPLICATION_CREDENTIALS: file }, fetchImpl, now: () => t, exec: noGcloud })
+  assert.equal(await ts(), 'ya29.sa1')
+  assert.equal(await ts(), 'ya29.sa1') // з кешу
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://oauth2.googleapis.com/token') // token_uri із файлу ключа не використовуємо
+  assert.equal(calls[0].init.method, 'POST')
+  t += 3480 * 1000 // строк (3599 с) мине за 2 хв — беремо новий
+  assert.equal(await ts(), 'ya29.sa2')
+
+  // HTTP-помилка обміну і не той файл — помилка без ключа; gcloud власника не підміняє явно заданий ключ
+  const bad = async () => ({ ok: false, status: 400, json: async () => ({}) })
+  await assert.rejects(makeTokenSource({ env: { GOOGLE_APPLICATION_CREDENTIALS: file }, fetchImpl: bad, exec: noGcloud })(), (e) => /HTTP 400/.test(e.message) && !e.message.includes('PRIVATE'))
+  fs.writeFileSync(file, JSON.stringify({ type: 'authorized_user', client_id: 'x' }))
+  await assert.rejects(makeTokenSource({ env: { GOOGLE_APPLICATION_CREDENTIALS: file }, fetchImpl, exec: noGcloud })(), /type=service_account/)
+  await assert.rejects(makeTokenSource({ env: { GOOGLE_APPLICATION_CREDENTIALS: `${file}.missing` }, fetchImpl, exec: noGcloud })(), /ENOENT/)
+})
+
+test('порти SIP/RTP (VPS): VG_SIP_PORT, VG_RTP_PORT, VG_RTP_PORT_RANGE → поля register; без них — як раніше', () => {
+  const line = { server: 'sip14.binotel.com', user: '901', password: 'pw' }
+  const plain = loadConfig({})
+  assert.deepEqual([plain.sipPort, plain.rtpPort, plain.rtpPortRange], [0, 0, 0])
+  assert.equal(portsError(plain), null)
+  assert.deepEqual(registerCommand(line, plain), { cmd: 'register', server: 'sip14.binotel.com', user: '901', password: 'pw', expires: 120 })
+  const vps = loadConfig({ VG_SIP_PORT: '5070', VG_RTP_PORT: '30000', VG_RTP_PORT_RANGE: '100', VG_SIP_TRUST: '45.91.130.64' })
+  assert.equal(portsError(vps), null)
+  assert.deepEqual(registerCommand(line, vps), { cmd: 'register', server: 'sip14.binotel.com', user: '901', password: 'pw', expires: 120, trust: '45.91.130.64', port: 5070, rtp_port: 30000, rtp_range: 100 })
+  // діапазон без початку не передаємо; помилки — до старту рушія
+  assert.equal('rtp_range' in registerCommand(line, loadConfig({ VG_RTP_PORT_RANGE: '100' })), false)
+  assert.match(portsError(loadConfig({ VG_RTP_PORT_RANGE: '100' })), /без VG_RTP_PORT/)
+  assert.match(portsError(loadConfig({ VG_SIP_PORT: '70000' })), /VG_SIP_PORT=70000/)
+  assert.match(portsError(loadConfig({ VG_SIP_PORT: '5070.5' })), /VG_SIP_PORT/)
+  assert.match(portsError(loadConfig({ VG_RTP_PORT: '80' })), /VG_RTP_PORT=80/)
+  assert.match(portsError(loadConfig({ VG_RTP_PORT: '65500', VG_RTP_PORT_RANGE: '100' })), /VG_RTP_PORT_RANGE=100/)
 })
 
 test('journal: один JSON-рядок на дзвінок у calls-YYYY-MM-DD.jsonl (київська дата), секретні поля відкидаються', () => {

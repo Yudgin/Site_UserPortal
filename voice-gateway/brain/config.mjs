@@ -161,6 +161,18 @@ export function parseDsStaff(spec) {
 // PIN менеджера для передзвону із зовнішнього номера: 4–8 цифр; інше — PIN не задано (зовнішні номери отримують 486)
 export const validPin = (v) => /^\d{4,8}$/.test(String(v ?? '').trim())
 
+// Фіксовані порти: помилка — текст для консолі (шлюз тоді не стартує), гаразд — null. Ті самі межі, що в рушії.
+export function portsError({ sipPort = 0, rtpPort = 0, rtpPortRange = 0 } = {}) {
+  const int = (v) => Number.isInteger(v)
+  if (sipPort && !(int(sipPort) && sipPort >= 1 && sipPort <= 65535)) return `VG_SIP_PORT=${sipPort}: нужен порт 1–65535`
+  if (rtpPort && !(int(rtpPort) && rtpPort >= 1024 && rtpPort <= 65534)) return `VG_RTP_PORT=${rtpPort}: нужен порт 1024–65534`
+  if (rtpPortRange && !rtpPort) return 'VG_RTP_PORT_RANGE задан без VG_RTP_PORT'
+  if (rtpPortRange && !(int(rtpPortRange) && rtpPortRange >= 4 && rtpPort + rtpPortRange <= 65535)) {
+    return `VG_RTP_PORT_RANGE=${rtpPortRange}: нужно целое ≥ 4, и VG_RTP_PORT + диапазон ≤ 65535`
+  }
+  return null
+}
+
 // Дані шлюзу (журнал, логи, голосові повідомлення клієнтів) — поза репозиторієм: worktree після злиття гілки
 // видаляють разом із усім, що в ньому лежить, а доставки повідомлень менеджерам ще немає (тут їх єдина копія).
 // macOS: ~/Library/Application Support/runferry-voice-gateway/data; Linux (ВМ): $XDG_DATA_HOME або ~/.local/share.
@@ -203,6 +215,12 @@ export function loadConfig(env = process.env) {
     // Звідки рушій приймає INVITE у реальному режимі: порожньо — IP реєстратора (DNS + звідки прийшов 200 на
     // REGISTER); задано (IP через кому) — лише ці адреси. Решті — 403 ще до сценарію.
     sipTrust: list(env.VG_SIP_TRUST).join(','),
+    // Фіксовані порти (VPS: правила ufw лише для них і лише з адрес Binotel). Порожньо / 0 — як раніше: SIP на
+    // випадковому порту, RTP від 4000. VG_RTP_PORT_RANGE — ширина діапазону від VG_RTP_PORT (RTP і RTCP — пара портів
+    // на ногу дзвінка, тож відкривати треба VG_RTP_PORT…VG_RTP_PORT+VG_RTP_PORT_RANGE+1). Перевірка — portsError().
+    sipPort: num(env.VG_SIP_PORT, 0),
+    rtpPort: num(env.VG_RTP_PORT, 0),
+    rtpPortRange: num(env.VG_RTP_PORT_RANGE, 0),
     // Внутрішні лінії Binotel: менеджер (картка + переведення) і запасна (так само: набір, картка, REFER/Replaces,
     // якщо менеджер не взяв). manager/fallback — як задано (номер лінії або URI); URI збирає gateway.mjs, коли
     // сервер лінії вже відомий. VG_FALLBACK=none — без запасної: одразу голосова пошта.
