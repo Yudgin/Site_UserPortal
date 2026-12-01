@@ -27,8 +27,31 @@
 // expireAt = +180 днів (TTL-політика Firestore). У callEvents (операторська дошка) — лише прапорцем
 // mirrorCallEvents і лише вхідні, на які ми відповіли по суті: туди вже пише call.incoming старий
 // операторський бот, інакше картки задвоюються.
+//
+// Пересилання в 1С (bot:/binotel2, власник 2026-12-01). Власник розділив обробку в 1С надвоє: bot:/binotel лише питає
+// нас і одразу відповідає Binotel, а реєстрацію дзвінка (документ ВходящийТелефонныйЗвонок, «Звонив …» у Telegram,
+// подія старому операторському боту, «Входящий звонок» в історії) робить новий bot:/binotel2 — його викликаємо МИ
+// після відповіді, тим самим тілом байт у байт (так 1С більше не тримає Binotel 8–30 с і routeData встигає).
+// Лише справжній apiCallSettings (requestType саме такий): вхідні, вихідні, приховані номери — за будь-яких
+// enabled/scope/рішення маршрутизації — і лише невелика плоска форма, як шле Binotel (forwardRejectReason).
+// Вмикач — system/binotelRouting.forwardTo1C (без деплою; документ читаємо на кожен apiCallSettings, і для прихованого
+// номера); документа немає → env BINOTEL_FORWARD_1C ('1'/'true'); документ не прочитався → останній прочитаний у цьому
+// інстансі; холодний інстанс без жодного прочитаного — ще до FORWARD_COLD_WAIT_MS чекаємо читання, інакше той самий env.
+// Вмикати РАЗОМ із розділенням у 1С: поки bot:/binotel робить усе сам, пересилання задвоїть картки й записи.
+// Рішення приймається ДО відповіді: якщо пересилаємо, відповідь несе заголовок X-Runferry-Forward: binotel2 («реєстрацію
+// беремо на себе» — обіцянка, не підтвердження), а журнал — forward.status 'pending'; сам виклик 1С — одразу після
+// відповіді, обробник чекає його до кінця. Cloud Run зараз без троттлінгу CPU (cpu-throttling: false), тож фонова
+// робота не голодує; якщо троттлінг увімкнуть, виклик 1С запізнюватиметься. Зупинка інстансу посеред виклику лишає
+// 'pending' назавжди — надійного повтору з журналу поки немає.
+// Адреса — ONEC_BINOTEL2_URL, інакше з ONEC_BOT_BASE_URL (…/hs/bot/bot → …/hs/bot/binotel2); Basic — ONEC_BOT_USERNAME/
+// ONEC_BOT_PASSWORD (ті самі, що в calls.js). Тайм-аут BINOTEL_FORWARD_TIMEOUT_MS (60 с). Повтор — один, через 3 с, і лише
+// коли запит, найімовірніше, не дійшов (502/503 від IIS, немає з'єднання): тайм-аут чи 500 можуть означати, що дзвінок
+// уже зареєстровано, повтор задвоїв би (1С може відсіяти повтор за X-Runferry-Event-Id — він той самий). Одночасних
+// викликів ≤ FORWARD_MAX_INFLIGHT. Захист від петлі — FORWARD_LOOP_*. Перевірки curl-ом — із заголовком
+// X-Runferry-No-Forward: 1. Результат — у журналі: binotelEvents.forward {status, toggle, reason?, httpStatus, ms,
+// attempts, error, reply, at}.
 import express from 'express'
-import { timingSafeEqual } from 'node:crypto'
+import { timingSafeEqual, createHash } from 'node:crypto'
 import { normPhone } from './phone.js'
 
 const nowIso = () => new Date().toISOString()
@@ -146,6 +169,9 @@ export const DEFAULT_ROUTING = {
   sendCustomerData: true,
   assignedToEmployeeNumber: null, // 1С зараз завжди шле 906
   mirrorCallEvents: false,
+  // Пересилати apiCallSettings у 1С bot:/binotel2 (реєстрація дзвінка в 1С) — див. «Пересилання в 1С» вгорі файлу.
+  // Діє незалежно від enabled/scope/mode. Документа немає → env BINOTEL_FORWARD_1C.
+  forwardTo1C: false,
 }
 
 const posInt = (v) => {
@@ -204,6 +230,7 @@ export function normalizeRouting(doc) {
     sendCustomerData: d.sendCustomerData !== false,
     assignedToEmployeeNumber: assigned === '' ? null : /^\d+$/.test(assigned) ? Number(assigned) : assigned, // числом, як шле 1С
     mirrorCallEvents: d.mirrorCallEvents === true,
+    forwardTo1C: d.forwardTo1C === true,
   }
 }
 
@@ -506,6 +533,160 @@ export function decideCallSettings({ fields, routing, lookup, siteUrl, nowMs = D
   return { response, decision, routeId, category, ...(priority && response.routeData ? { priority } : {}) }
 }
 
+// ---------- пересилання в 1С bot:/binotel2 ----------
+
+// 1С реєструє дзвінок 8–30 с; чекаємо з запасом, але не вічно (обробник уже відповів, це лише фонова робота).
+// Ціле число мс; «60s», «0» тощо → 60 с (NaN обривав би кожне пересилання за мілісекунди — ревʼю 2026-12-01).
+const FORWARD_TIMEOUT_MS = posInt(process.env.BINOTEL_FORWARD_TIMEOUT_MS) ?? 60000
+const FORWARD_RETRY_DELAY_MS = 3000
+// Захист від петлі (якщо bot:/binotel2 колись сам покличе нас тим самим тілом; у apiCallSettings немає id дзвінка, тож
+// ключ — саме тіло): те саме тіло частіше ніж раз на 5 с — 'skipped-duplicate'; більше 3 разів за 3 хв — 'skipped-loop'
+// (повільна петля, якщо 1С кличе нас наприкінці своєї обробки). На журналі 2026-10-16…12-01 (239 справжніх вхідних і
+// вихідних через 1С, без тестових номерів) перше правило не зачепило б жодного дзвінка, друге — один.
+const FORWARD_LOOP_WINDOW_MS = 5000
+const FORWARD_LOOP_SLOW_MS = 180000
+const FORWARD_LOOP_SLOW_MAX = 3
+const FORWARD_RECENT_MAX = 500 // скільки відбитків тіл тримаємо для захисту від петлі
+// Одночасних викликів 1С не більше цього (реально 1–3): решта — 'skipped-busy', щоб токен вебхука не міг завалити
+// 1С і пам'ять інстансу (ревʼю безпеки 2026-12-01).
+const FORWARD_MAX_INFLIGHT = 20
+// Холодний інстанс, документ маршрутизації ще жодного разу не прочитано: стільки ще чекаємо його до відповіді, щоб
+// вмикач не взявся з env (лише перші дзвінки інстансу; відповідь тоді й так {} 'routing-timeout').
+const FORWARD_COLD_WAIT_MS = 1500
+// Справжній apiCallSettings від Binotel — плоска форма на ~200 байт (найбільше в журналі — 205).
+const FORWARD_MAX_BYTES = 8 * 1024
+const FORM_CT = /^application\/x-www-form-urlencoded\s*(;\s*charset="?[\w-]+"?\s*)?$/i
+const FIELD_KEY = /^[A-Za-z][A-Za-z0-9_]*$/
+const FORWARD_REPLY_MAX = 500 // скільки відповіді 1С кладемо в журнал
+const FORWARD_REPLY_READ_MAX = 4096 // більше з відповіді 1С не читаємо (решту потоку скасовуємо)
+// Повтор — лише коли запит точно не дійшов до 1С: IIS/шлюз відповів 502/503 або з'єднання не встановилося.
+const RETRY_HTTP = new Set([502, 503])
+const RETRY_NET = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT'])
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+const safeDecode = (s) => {
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
+// Адреса й облікові дані bot:/binotel2. ONEC_BINOTEL2_URL — як є; інакше з ONEC_BOT_BASE_URL: корінь HTTP-сервісу
+// (…/hs/<корінь>/<шаблон> → …/hs/<корінь>/binotel2; сьогодні …/hs/bot/bot → …/hs/bot/binotel2). Лише https (http —
+// тільки localhost для тестів). Логін/пароль з адреси (user:pass@) прибираються з неї (fetch таку адресу не приймає,
+// а в журнал і логи адреса не потрапляє взагалі) і беруться, лише якщо ONEC_BOT_USERNAME порожній.
+// Немає адреси або вона некоректна → null (пересилання 'not-configured').
+export function resolveBinotel2Target(env = process.env) {
+  let raw = String(env.ONEC_BINOTEL2_URL || '').trim()
+  if (!raw) {
+    const base = String(env.ONEC_BOT_BASE_URL || '').trim()
+    if (!base) return null
+    try {
+      const u = new URL(base)
+      const seg = u.pathname.replace(/\/+$/, '').split('/')
+      const hs = seg.indexOf('hs')
+      const keep = hs >= 0 && seg.length > hs + 1 ? seg.slice(0, hs + 2) : seg.slice(0, -1)
+      u.pathname = [...keep, 'binotel2'].join('/')
+      u.search = ''
+      u.hash = ''
+      raw = u.toString()
+    } catch { return null }
+  }
+  let u
+  try { u = new URL(raw) } catch { return null }
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && LOCAL_HOSTS.has(u.hostname))) return null
+  const urlUser = safeDecode(u.username)
+  const urlPass = safeDecode(u.password)
+  u.username = ''
+  u.password = ''
+  const envUser = String(env.ONEC_BOT_USERNAME || '')
+  return { url: u.toString(), user: envUser || urlUser, pass: envUser ? String(env.ONEC_BOT_PASSWORD || '') : urlPass }
+}
+export const resolveBinotel2Url = (env = process.env) => resolveBinotel2Target(env)?.url || ''
+
+const envOn = (v) => /^(1|true|yes|on)$/i.test(String(v ?? '').trim())
+// Чи пересилати: документ маршрутизації прочитано → його forwardTo1C; документа немає → env BINOTEL_FORWARD_1C;
+// не прочитався (тайм-аут, помилка) → останній прочитаний у цьому інстансі, інакше env.
+export function forwardToggle(routing, cached, envValue) {
+  if (routing) return routing.missing ? { on: envOn(envValue), source: 'env' } : { on: routing.forwardTo1C === true, source: 'doc' }
+  if (cached && !cached.missing) return { on: cached.forwardTo1C === true, source: 'cache' }
+  return { on: envOn(envValue), source: 'env' }
+}
+
+// Відповідь 1С — не більше maxBytes (решту потоку скасовуємо): у журнал іде 500 символів, а res.text() прочитав би
+// хоч 300 МБ (ревʼю безпеки 2026-12-01).
+const readCapped = async (res, maxBytes) => {
+  const stream = res?.body
+  if (!stream || typeof stream.getReader !== 'function') return String(await res.text())
+  const reader = stream.getReader()
+  const chunks = []
+  let size = 0
+  try {
+    while (size < maxBytes) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(Buffer.from(value))
+      size += value.length
+    }
+  } finally {
+    reader.cancel().catch(() => {})
+  }
+  return Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8')
+}
+
+// POST тіла як є (байт у байт) з тим самим Content-Type; Basic — облікові дані bot-контуру 1С. Один повтор через
+// retryDelayMs і лише коли запит точно не дійшов (RETRY_HTTP / RETRY_NET): тайм-аут чи 500 можуть означати, що 1С уже
+// зареєструвала дзвінок, — повтор задвоїв би картку в Telegram і документ. Ніколи не кидає.
+// → {status: 'ok'|'http-error'|'timeout'|'network-error', httpStatus, ms, attempts, error, reply}
+export async function forwardToOnec({
+  url, user = '', pass = '', body, contentType = '', eventId = '',
+  fetchImpl = globalThis.fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  timeoutMs = FORWARD_TIMEOUT_MS, retryDelayMs = FORWARD_RETRY_DELAY_MS,
+}) {
+  const started = Date.now()
+  const headers = {
+    'Content-Type': contentType || 'application/x-www-form-urlencoded',
+    'X-Binotel-Via': 'runferry',
+  }
+  if (eventId) headers['X-Runferry-Event-Id'] = String(eventId)
+  if (user) headers.Authorization = `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`
+  const once = async () => {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), timeoutMs)
+    try {
+      // redirect 'manual': 301/302 перетворили б POST на GET (і понесли б Basic на іншу адресу) — 3xx це помилка налаштування
+      const res = await fetchImpl(url, { method: 'POST', headers, body, signal: ac.signal, redirect: 'manual' })
+      let text = ''
+      let bodyError = null
+      // Статус 1С уже віддала — тіло відповіді необов'язкове; тайм-аут на ньому лише позначаємо.
+      try { text = await readCapped(res, FORWARD_REPLY_READ_MAX) } catch { bodyError = ac.signal.aborted ? 'reply body timeout' : 'reply body error' }
+      const reply = text.slice(0, FORWARD_REPLY_MAX) || null
+      if (res.status >= 200 && res.status < 300) return { status: 'ok', httpStatus: res.status, reply, error: bodyError }
+      return { status: 'http-error', httpStatus: res.status, reply, error: bodyError, retry: RETRY_HTTP.has(res.status) }
+    } catch (e) {
+      if (ac.signal.aborted) return { status: 'timeout', error: `no answer in ${timeoutMs} ms` }
+      const code = String(e?.cause?.code || e?.code || '')
+      // Без коду (напр. «bad port») — причина з cause, а не загальне «fetch failed».
+      const detail = code || String(e?.cause?.message || e?.message || e)
+      return { status: 'network-error', error: detail.slice(0, 200), retry: RETRY_NET.has(code) }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  let attempts = 0
+  let r
+  for (;;) {
+    attempts++
+    try { r = await once() } catch (e) { r = { status: 'network-error', error: String(e?.message || e).slice(0, 200) } }
+    if (!r.retry || attempts >= 2) break
+    await sleep(retryDelayMs)
+  }
+  return {
+    status: r.status,
+    httpStatus: r.httpStatus ?? null,
+    ms: Date.now() - started,
+    attempts,
+    error: r.error ?? null,
+    reply: r.reply ?? null,
+  }
+}
+
 // ---------- маршрут ----------
 
 const safeEqual = (a, b) => {
@@ -523,6 +704,39 @@ export function registerBinotelWebhook(app, deps) {
   const { adminDb, siteUrl } = deps
   const TOKEN = process.env.BINOTEL_WEBHOOK_TOKEN || ''
   if (!TOKEN) console.warn('⚠️  BINOTEL_WEBHOOK_TOKEN not set — /api/binotel/* answers 503')
+  // Пересилання в 1С bot:/binotel2. deps.forward — лише для тестів (адреса, fetch, таймінги без env).
+  const fwdCfg = deps.forward || {}
+  const fwdTarget = fwdCfg.target !== undefined ? fwdCfg.target : resolveBinotel2Target(process.env)
+  const fwdEnv = fwdCfg.envDefault !== undefined ? fwdCfg.envDefault : process.env.BINOTEL_FORWARD_1C
+  const fwdDedupMs = fwdCfg.dedupMs ?? FORWARD_LOOP_WINDOW_MS
+  const fwdSlowMs = fwdCfg.loopSlowMs ?? FORWARD_LOOP_SLOW_MS
+  const fwdSlowMax = fwdCfg.loopSlowMax ?? FORWARD_LOOP_SLOW_MAX
+  const fwdMaxInflight = fwdCfg.maxInflight ?? FORWARD_MAX_INFLIGHT
+  const fwdColdWaitMs = fwdCfg.coldWaitMs ?? FORWARD_COLD_WAIT_MS
+  const fwdOpts = {
+    ...(fwdCfg.fetchImpl ? { fetchImpl: fwdCfg.fetchImpl } : {}),
+    ...(fwdCfg.sleep ? { sleep: fwdCfg.sleep } : {}),
+    ...(fwdCfg.timeoutMs != null ? { timeoutMs: fwdCfg.timeoutMs } : {}),
+    ...(fwdCfg.retryDelayMs != null ? { retryDelayMs: fwdCfg.retryDelayMs } : {}),
+  }
+  let fwdInflight = 0
+  // Захист від петлі (див. FORWARD_LOOP_*): sha256 тіла → часи пересилань за останні fwdSlowMs. Map зберігає порядок
+  // вставки, а запис перевставляємо — спереду ті, кого давно не пересилали; прибирання до першого свіжого.
+  // Пам'ять інстансу: при кількох інстансах (maxScale 3) петля зупиниться трохи пізніше.
+  const recentForwards = new Map()
+  const loopGuard = (hash, now) => {
+    for (const [k, ts] of recentForwards) {
+      if (now - ts[ts.length - 1] < fwdSlowMs && recentForwards.size <= FORWARD_RECENT_MAX) break
+      recentForwards.delete(k)
+    }
+    const ts = (recentForwards.get(hash) || []).filter((t) => now - t < fwdSlowMs)
+    if (ts.length && now - ts[ts.length - 1] < fwdDedupMs) return 'skipped-duplicate'
+    if (ts.length >= fwdSlowMax) return 'skipped-loop'
+    ts.push(now)
+    recentForwards.delete(hash)
+    recentForwards.set(hash, ts)
+    return null
+  }
 
   // Тіло читаємо самі (глобальні парсери пропускають /api/binotel/ — див. index.js): потрібні сирі байти
   // для журналу і власний розбір вкладених полів.
@@ -551,9 +765,20 @@ export function registerBinotelWebhook(app, deps) {
       orders: orderSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
     }
   }
+  // Останній прочитаний документ — для вмикача пересилання, коли свіжого читання не вийшло. Повільне старіше читання
+  // не перезаписує новіше (лічильник запитів).
+  let lastRouting = null
+  let routingSeq = 0
+  let lastRoutingSeq = 0
   const loadRouting = async () => {
+    const seq = ++routingSeq
     const s = await adminDb.collection('system').doc('binotelRouting').get()
-    return normalizeRouting(s.exists ? s.data() : null)
+    const r = normalizeRouting(s.exists ? s.data() : null)
+    if (seq > lastRoutingSeq) {
+      lastRoutingSeq = seq
+      lastRouting = r
+    }
+    return r
   }
   // Прогрів gRPC-каналу Firestore на старті інстансу: перше читання після холодного старту ~0,5–1 с,
   // а 1С чекає нас ≤ 2 с — нехай цю ціну заплатить старт, а не перший дзвінок.
@@ -569,24 +794,113 @@ export function registerBinotelWebhook(app, deps) {
     return parseBinotelBody('', ct)
   }
 
+  // Тіло для 1С — ті самі байти, що прийшли (express.raw або req.rawBody). Якщо тіло з'їв глобальний парсер — плоскі
+  // поля назад у форму. Порожнє → null. Content-Type — той самий, якщо це форма, інакше форма без charset.
+  const forwardBody = (req) => {
+    const ct = String(req.get('content-type') || '')
+    const contentType = FORM_CT.test(ct) ? ct : 'application/x-www-form-urlencoded'
+    if (Buffer.isBuffer(req.body) && req.body.length) return { buf: req.body, contentType }
+    if (Buffer.isBuffer(req.rawBody) && req.rawBody.length) return { buf: req.rawBody, contentType }
+    if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+      const p = new URLSearchParams()
+      for (const [k, v] of Object.entries(req.body)) if (typeof v === 'string') p.append(k, v)
+      const s = p.toString()
+      if (s) return { buf: Buffer.from(s, 'utf8'), contentType: 'application/x-www-form-urlencoded' }
+    }
+    return null
+  }
+  // Пересилаємо лише те, що схоже на справжній apiCallSettings від Binotel: невелика плоска форма з полями-словами,
+  // callType 0/1 і числовим companyID. Інакше токен вебхука дозволяв би слати в 1С від імені бота будь-яке тіло
+  // (XML, multipart, вкладені поля — ревʼю безпеки 2026-12-01). Усі 303 справжні запити через 1С (журнал
+  // 2026-10-16…12-01) перевірку проходять; не проходять лише ручні тести curl. → причина відмови або null.
+  const forwardRejectReason = (req, parsed, f, body) => {
+    const ct = String(req.get('content-type') || '')
+    if (ct && !FORM_CT.test(ct)) return 'content-type'
+    if (parsed.format === 'json') return 'json'
+    if (body.buf.length > FORWARD_MAX_BYTES) return 'too-big'
+    const entries = Object.entries(f)
+    if (!entries.length || entries.some(([k, v]) => !FIELD_KEY.test(k) || typeof v !== 'string')) return 'fields'
+    if (!/^[01]$/.test(str(f.callType).trim()) || !/^\d+$/.test(str(f.companyID).trim())) return 'fields'
+    return null
+  }
+
+  // Рішення про пересилання — ДО відповіді: заголовок X-Runferry-Forward і поле журналу мають збігатися з тим, що
+  // зробимо після. → {entry: {status, toggle, reason?}, body | null}; body є лише коли справді пересилаємо (тоді
+  // місце в лічильнику одночасних викликів уже зайняте — звільняє runForward).
+  const planForward = (req, parsed, f, routing) => {
+    const toggle = forwardToggle(routing, lastRouting, fwdEnv)
+    const entry = (status, extra = {}) => ({ status, toggle: toggle.source, ...extra })
+    if (!toggle.on) return { entry: entry('off'), body: null }
+    // Перевірки curl-ом (з токеном) при ввімкненому пересиланні інакше реєстрували б у 1С вигадані дзвінки й картки
+    // «Звонив …» у Telegram сервісу. 1С і Binotel цей заголовок не шлють.
+    if (envOn(req.get('x-runferry-no-forward'))) return { entry: entry('suppressed'), body: null }
+    if (!fwdTarget) return { entry: entry('not-configured'), body: null }
+    const body = forwardBody(req)
+    if (!body) return { entry: entry('no-body'), body: null }
+    const bad = forwardRejectReason(req, parsed, f, body)
+    if (bad) return { entry: entry('rejected-body', { reason: bad }), body: null }
+    if (fwdInflight >= fwdMaxInflight) return { entry: entry('skipped-busy'), body: null }
+    const skip = loopGuard(createHash('sha256').update(body.buf).digest('hex'), Date.now())
+    if (skip) return { entry: entry(skip), body: null }
+    fwdInflight++
+    return { entry: entry('pending'), body }
+  }
+
+  // Сам виклик 1С — після відповіді; результат дописуємо в журнал (merge). Ніколи не кидає.
+  const runForward = async (plan, journalRef, write, expireAt) => {
+    let r
+    try {
+      r = await forwardToOnec({
+        url: fwdTarget.url, user: fwdTarget.user, pass: fwdTarget.pass,
+        body: plan.body.buf, contentType: plan.body.contentType, eventId: journalRef?.id || '', ...fwdOpts,
+      })
+    } catch (e) {
+      r = { status: 'error', httpStatus: null, ms: null, attempts: null, error: String(e?.message || e).slice(0, 200), reply: null }
+    } finally {
+      fwdInflight--
+    }
+    // У лог — лише статус і код помилки: ні тіла (номер клієнта), ні облікових даних, ні відповіді 1С.
+    if (r.status !== 'ok') {
+      console.error(`binotel/forward→1C: ${r.status}${r.httpStatus ? ` HTTP ${r.httpStatus}` : ''}${r.error ? ` (${r.error})` : ''}, attempts ${r.attempts}, event ${journalRef?.id || '-'}`)
+    }
+    if (!journalRef) return
+    // Основний запис журналу має лягти першим: його set без merge затер би поле forward.
+    if (write) await write.catch(() => {})
+    try {
+      // await у try: Firestore на невалідних даних кидає синхронно, .catch промісу цього не ловить
+      await journalRef.set({ forward: { ...plan.entry, ...r, at: nowIso() }, ...(expireAt ? { expireAt } : {}) }, { merge: true })
+    } catch (e) {
+      console.error('binotel/forward journal:', e?.message || e)
+    }
+  }
+
   const handleCallSettings = async (req, reply) => {
     const started = Date.now()
     const parsed = readBody(req)
     const f = parsed.data && typeof parsed.data === 'object' ? parsed.data : {}
     const phone = normPhone(str(f.externalNumber)) || null
     const requestType = str(f.requestType)
+    const isCallSettings = requestType === 'apiCallSettings'
     let result = { response: {}, decision: 'error' }
     let routing = null
+    let routingP = null // читання документа маршрутизації цього запиту (бюджет не скасовує його — для холодного старту)
     let lookup = null
     if (!adminDb) {
       result = { response: {}, decision: 'no-db' }
-    } else if (!phone || (requestType && requestType !== 'apiCallSettings')) {
-      // Порожній, прихований, короткий номер або не apiCallSettings — {} одразу, без жодного читання Firestore.
+    } else if (!phone || (requestType && !isCallSettings)) {
+      // Порожній, прихований, короткий номер або не apiCallSettings — {} без пошуку клієнта. Для apiCallSettings
+      // читаємо лише документ маршрутизації: свіжий вмикач пересилання в 1С (прихований номер — теж дзвінок для 1С).
+      if (isCallSettings) {
+        routingP = loadRouting()
+        const r = await withBudget(routingP, LOOKUP_BUDGET_MS)
+        routing = r === TIMEOUT ? null : r
+      }
       result = decideCallSettings({ fields: f, routing: null, lookup: null, siteUrl })
     } else {
       try {
+        routingP = loadRouting()
         const [r, l] = await Promise.all([
-          withBudget(loadRouting(), LOOKUP_BUDGET_MS),
+          withBudget(routingP, LOOKUP_BUDGET_MS),
           withBudget(lookupClient(phone), LOOKUP_BUDGET_MS),
         ])
         routing = r === TIMEOUT ? null : r
@@ -599,15 +913,29 @@ export function registerBinotelWebhook(app, deps) {
     }
     const latencyMs = Date.now() - started // час до рішення; журнал нижче — окремо
 
+    // ---- пересилання в 1С bot:/binotel2: лише справжній apiCallSettings (вхідний, вихідний, прихований номер), за
+    // будь-яких enabled/scope/рішення — реєстрація дзвінка в 1С не залежить від того, що ми відповіли ----
+    let fwdRouting = routing
+    if (isCallSettings && fwdTarget && !fwdRouting && !lastRouting && routingP) {
+      // Холодний інстанс: документ ще жодного разу не прочитано — чекаємо ще трохи (лише перші дзвінки інстансу; відповідь
+      // тоді й так {}), інакше вмикач узявся б з env і дзвінок не потрапив би в 1С (ревʼю 2026-12-01).
+      const r = await withBudget(routingP, fwdColdWaitMs)
+      if (r !== TIMEOUT) fwdRouting = r
+    }
+    const fwdPlan = isCallSettings ? planForward(req, parsed, f, fwdRouting) : null
+
     // ---- журнал: запис стартує до відповіді, чекаємо його ≤ JOURNAL_BUDGET_MS ----
     let journalRef = null
     let main = null
+    let write = null
+    let expireAt = null
     const at = nowIso()
     const field = (v, max = 64) => str(v).slice(0, max) || null
     if (adminDb) {
       try {
         journalRef = adminDb.collection('binotelEvents').doc()
         const nowMs = Date.now()
+        expireAt = new Date(nowMs + JOURNAL_TTL_DAYS * DAY_MS)
         main = lookup ? pickRequests(lookup.requests, nowMs, routing || DEFAULT_ROUTING).main : null
         const callTypeStr = str(f.callType).trim()
         const entry = {
@@ -634,12 +962,14 @@ export function registerBinotelWebhook(app, deps) {
           category: result.category || null,
           serviceRequestId: main?.id || null,
           latencyMs,
+          // Пересилання в 1С: 'pending' (результат допишемо після), 'off', 'not-configured', 'no-body', 'skipped-duplicate'
+          forward: fwdPlan ? fwdPlan.entry : null,
           at,
-          expireAt: new Date(nowMs + JOURNAL_TTL_DAYS * DAY_MS),
+          expireAt,
         }
         // Ключі розібраного тіла — від АТС. Firestore відкидає порожні імена, __x__, вкладені масиви, глибину > 20 —
         // інколи синхронним винятком, тому перша спроба загорнута в then: запасний запис без parsed спрацює завжди.
-        const write = Promise.resolve()
+        write = Promise.resolve()
           .then(() => journalRef.set(entry))
           .catch(() => journalRef.set({ ...entry, parsed: null, parsedRejected: true }))
         write.catch((e) => console.error('binotel/call-settings journal:', e.message))
@@ -648,7 +978,16 @@ export function registerBinotelWebhook(app, deps) {
         console.error('binotel/call-settings journal:', e.message)
       }
     }
-    reply(result.response, result.priority && result.response.routeData ? { 'X-Runferry-Route-Priority': result.priority } : null)
+    const headers = {}
+    if (result.priority && result.response.routeData) headers['X-Runferry-Route-Priority'] = result.priority
+    // «Реєстрацію в 1С (bot:/binotel2) беремо на себе» — 1С за цим заголовком може вирішувати, чи реєструвати самій.
+    if (fwdPlan?.body) headers['X-Runferry-Forward'] = 'binotel2'
+    reply(result.response, Object.keys(headers).length ? headers : null)
+
+    // Пересилання стартує одразу після відповіді (паралельно з дзеркалом), чекаємо його в кінці обробника.
+    // .catch одразу: якщо обробник вийде з винятком раніше за await нижче, відхилення не стане необробленим (Node 20
+    // на ньому завершує процес).
+    const forwarding = fwdPlan?.body ? runForward(fwdPlan, journalRef, write, expireAt).catch((e) => console.error('binotel/forward:', e?.message || e)) : null
 
     // Дзеркало в callEvents — некритичне, після відповіді; лише для вхідних, на які ми відповіли по суті (інакше
     // дублювали б картки старого бота).
@@ -662,6 +1001,7 @@ export function registerBinotelWebhook(app, deps) {
         direction: 'inbound', at, lastType: 'call.incoming', updatedAt: at,
       }, { merge: true }).catch((e) => console.error('binotel/call-settings mirror:', e.message))
     }
+    if (forwarding) await forwarding
   }
 
   // Обгортка: будь-який виняток після авторизації → 200 {} (1С тоді відповідає по-старому), і ніколи не

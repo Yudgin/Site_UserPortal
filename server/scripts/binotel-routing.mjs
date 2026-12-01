@@ -15,6 +15,8 @@
 //   node scripts/binotel-routing.mjs set mode=byClient         # сценарій за категорією клієнта (categoryRoutes)
 //   node scripts/binotel-routing.mjs category openRequest 12345 [route|routeWithTime] | category knownClient off
 //   node scripts/binotel-routing.mjs log [N]                   # останні N подій binotelEvents (типово 10)
+//   node scripts/binotel-routing.mjs set forwardTo1C=true      # пересилати apiCallSettings у 1С bot:/binotel2 (реєстрація
+//                                                              # дзвінка в 1С) — РАЗОМ із розділенням у 1С; false — вимкнути
 import { initializeApp, applicationDefault } from 'firebase-admin/app'
 import { getFirestore, FieldValue, FieldPath } from 'firebase-admin/firestore'
 import { normPhone } from '../phone.js'
@@ -127,7 +129,8 @@ switch (cmd) {
     const q = await db.collection('binotelEvents').orderBy('at', 'desc').limit(n).get()
     for (const d of q.docs) {
       const x = d.data()
-      console.log(`${x.at}  ${x.kind}  via=${x.via}  ${x.category || ''}${x.priority ? ' priority=' + x.priority : ''}  ${x.callType === 1 ? 'OUT' : 'IN '}  ${x.externalNumber || '-'} → ${x.pbxNumber || x.internalNumber || '-'}  ${x.decision}  ${x.latencyMs} мс  ${JSON.stringify(x.response)}`)
+      const fw = x.forward ? `  1С:${x.forward.status}${x.forward.httpStatus ? '/' + x.forward.httpStatus : ''}${x.forward.ms != null ? ' ' + x.forward.ms + ' мс' : ''}${x.forward.attempts > 1 ? ' ×' + x.forward.attempts : ''}` : ''
+      console.log(`${x.at}  ${x.kind}  via=${x.via}  ${x.category || ''}${x.priority ? ' priority=' + x.priority : ''}  ${x.callType === 1 ? 'OUT' : 'IN '}  ${x.externalNumber || '-'} → ${x.pbxNumber || x.internalNumber || '-'}  ${x.decision}  ${x.latencyMs} мс  ${JSON.stringify(x.response)}${fw}`)
     }
     if (!q.size) console.log('binotelEvents порожній')
     break
