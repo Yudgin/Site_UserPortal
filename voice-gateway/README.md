@@ -793,7 +793,7 @@ RTP-портах (идёт звонок) скрипт не перезапуск�
 scp voice-gateway/deploy/install.sh root@<vps>:/root/ && ssh root@<vps> bash /root/install.sh origin/<ветка>
 ```
 
-`install.sh` ставит пакеты сборки, Node 24 (архив nodejs.org со сверкой SHA-256), собирает pjproject 2.17 из исходников
+`install.sh` ставит пакеты сборки, swap-файл 2 ГБ (`vm.swappiness=10`; если swap ещё нет), Node 24 (архив nodejs.org со сверкой SHA-256), собирает pjproject 2.17 из исходников
 (архив GitHub со сверкой SHA-256 — тем же, что у Homebrew; без видео, звуковых карт и TLS, 5–15 мин на 1 vCPU), создаёт
 пользователя `voicegw` и каталоги, клонирует код, вызывает `update.sh --no-restart`, ставит и включает юнит (не
 запускает), правила ufw. Затем вручную: ключ сервисного аккаунта → `gcp-sa.json`, `ai-elevenlabs.json` с Mac →

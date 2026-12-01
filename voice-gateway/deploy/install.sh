@@ -3,7 +3,7 @@
 #   scp voice-gateway/deploy/install.sh root@<vps>:/root/ && ssh root@<vps> bash /root/install.sh [ref]
 # ref — ветка / тег / коммит из GitHub (по умолчанию — ветка развёртывания ниже).
 #
-# Что делает: пакеты сборки; Node 24 (архив nodejs.org, сверка SHA-256) в /opt/node; pjproject 2.17 из исходников
+# Что делает: пакеты сборки; swap 2 ГБ (если swap нет); Node 24 (архив nodejs.org, сверка SHA-256) в /opt/node; pjproject 2.17 из исходников
 # (сверка SHA-256, без видео/звуковых карт/TLS) в /opt/pjproject-2.17; системный пользователь voicegw; код — частичный
 # клон публичного репозитория в /opt/runferry-voice-gateway/app (только voice-gateway/ и server/); затем update.sh
 # (npm ci в server/, сборка движка), служба systemd (включена, НЕ запущена), правила ufw (firewall.sh).
@@ -37,6 +37,19 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends \
   build-essential pkg-config git ca-certificates curl xz-utils lsof tcpdump >/dev/null
 echo "ok"
+
+say "swap 2 ГБ (подстраховка: 2 ГБ ОЗУ на шлюз, WireGuard и tinyproxy; всплески — npm ci, сборка)"
+if [ -n "$(swapon --noheadings --show=NAME)" ]; then
+  echo "уже есть: $(swapon --noheadings --show=NAME,SIZE | tr '\n' ' ')"
+else
+  [ -f /swapfile ] || { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap -L swap /swapfile >/dev/null; }
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  systemctl daemon-reload
+  echo "включён"
+fi
+printf '%s\n' '# runferry: swap как подстраховка, ОЗУ в приоритете' 'vm.swappiness=10' > /etc/sysctl.d/90-runferry-swap.conf
+sysctl -q -p /etc/sysctl.d/90-runferry-swap.conf
 
 say "Node $NODE_VERSION"
 if [ "$(/opt/node/bin/node -v 2>/dev/null || true)" = "$NODE_VERSION" ]; then
