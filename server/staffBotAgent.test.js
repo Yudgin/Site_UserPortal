@@ -69,7 +69,7 @@ class FakeDb {
     this.chain = new Promise((r) => { release = r })
     await prev
     try {
-      return await fn({ get: (ref) => ref.get(), set: (ref, v, opts) => this.set(ref._col, ref.id, v, opts) })
+      return await fn({ get: (ref) => ref.get(), set: (ref, v, opts) => this.set(ref._col, ref.id, v, opts), delete: (ref) => { delete this.col(ref._col)[ref.id] } })
     } finally { release() }
   }
 }
@@ -89,16 +89,19 @@ const notifyCalls = []
 let notifyMode = 'sent'
 const notifyClient = async (args) => {
   notifyCalls.push(args)
-  if (notifyMode === 'throw') throw new Error('gateway down')
+  if (notifyMode === 'throw') throw new Error('journal write failed')
   const id = args.serviceRequestId && args.clientKey ? `ntf-${args.serviceRequestId}-custom-${args.clientKey}` : `ntf-auto-${notifyCalls.length}`
-  return notifyMode === 'sent' ? { id, status: 'sent', channel: 'sms', via: 'sms', error: null } : { id, status: 'failed', channel: 'sms', error: 'sms failed' }
+  if (notifyMode === 'timeout') return { id, status: 'failed', channel: 'sms', error: 'timeout of 15000ms exceeded' }
+  return notifyMode === 'sent' ? { id, status: 'sent', channel: 'sms', via: 'sms', error: null } : { id, status: 'failed', channel: 'sms', error: 'NOT_ENOUGH_CREDITS' }
 }
 const POSTOMAT = '95dc212d-479c-4ffb-a8ab-8c1b9073d0bc'
 const npCalls = []
 let npMode = 'ok'
+let npAddrMode = 'ok'
 let ttnSeq = 0
 const np = async (apiKey, model, method, props) => {
   npCalls.push({ apiKey, model, method, props })
+  if (model === 'Address' && npAddrMode === 'fail') return { success: false, errors: ['API key expired'] }
   if (model === 'Address' && method === 'searchSettlements') {
     return { success: true, data: [{ Addresses: [
       { Present: 'с. Буча, Інша обл.', MainDescription: 'Буча', Area: 'Інша', DeliveryCity: 'city-bucha-v', Warehouses: 1 },
@@ -331,7 +334,7 @@ test('repair: proposal resolves the client, NP branch (no postomats) and shows t
   assert.equal(action.requestId, p.requestId)
   assert.deepEqual([p.clientName, p.phone, p.centerId, p.templateId, p.size, p.declaredValue, p.notify], ['Петренко Іван', '+380673833000', 'cBucha', 'tpl-small', 'small', 300, true])
   assert.deepEqual(p.client, { cityRef: 'city-bucha', cityName: 'м. Буча, Бучанський р-н, Київська обл.', warehouseRef: 'wh-3', warehouseName: 'Відділення №3 (до 30 кг): вул. Тестова, 1' })
-  for (const re of [/наша заявка, без 1С/, /центр: Буча/, /Петренко Іван, \+380 67 383 30 00/, /посилка: мала \(шаблон «Буча мала»\)/,
+  for (const re of [/наша заявка, без 1С/, /центр: Буча/, /Петренко Іван, \+380 67 383 30 00/, /посилка: мала \(шаблон «Буча мала», ФОП Тест\)/,
     /відправник — клієнт: м\. Буча.*Відділення №3/, /оплачує відправник/, /інші населені пункти.*с\. Буча, Інша обл\./, /SMS клієнту з номером ТТН: «RunFerry: заявку на ремонт прийнято/]) {
     assert.match(action.summary, re)
   }
@@ -372,7 +375,7 @@ test('repair: confirmation creates our request, the incoming TTN by the template
   assert.equal(notifyCalls.length, before)
 })
 
-test('repair: NP refusal keeps the request, clears the attempt mark and allows a retry; a lost NP answer blocks a blind retry', async () => {
+test('repair: NP refusal rolls the fresh request back (no orphan) and the same action retries; a lost NP answer blocks a blind retry', async () => {
   const mk = async () => (await propose(S.owner, 'propose_create_repair', { phone: '0673833000', centerId: 'cBucha', parcelSize: 'big', complaint: 'не світить фара', notifyClient: false })).action
   const savesBefore = saves().length
   // відмова НП (накладної точно немає)
@@ -381,13 +384,14 @@ test('repair: NP refusal keeps the request, clears the attempt mark and allows a
   assert.ok(a1.summary.includes(`з заявки ${lastRepair}`), 'відділення взято з останньої заявки клієнта')
   assert.match(a1.summary, /SMS клієнту: не надсилати/)
   npMode = 'reject'
+  const countBefore = db.get('staffBotCounters', `repairs_${day}`).count
   let r = await core.applyAction(S.owner, a1)
   npMode = 'ok'
   assert.equal(r.code, 'TTN_FAILED')
-  assert.match(r.text, /Weight is invalid/)
-  let sr = db.get('serviceRequests', a1.params.requestId)
-  assert.equal(sr.waybillNumber, undefined)
-  assert.equal(sr.npAttempt, null)
+  assert.equal(r.retryable, true)
+  assert.match(r.text, /Weight is invalid[\s\S]*Заявку теж не створено/)
+  assert.equal(db.get('serviceRequests', a1.params.requestId), undefined, 'заявки-сироти немає')
+  assert.equal(db.get('staffBotCounters', `repairs_${day}`).count, countBefore, 'місце в ліміті повернуто')
   r = await core.applyAction(S.owner, a1)
   assert.equal(r.code, 'CREATED', r.text)
   assert.ok(db.get('serviceRequests', a1.params.requestId).waybillNumber)
@@ -453,6 +457,99 @@ test('repair: a foreign request under the same id is never treated as «already 
   assert.equal(r.code, 'ID_COLLISION')
   assert.equal(saves().length, n)
   assert.equal(db.get('serviceRequests', action.params.requestId).clientPhone, '+380501112233', 'чужу заявку не змінено')
+})
+
+// ---------- через транспорт бота (кнопки, повтор) ----------
+const makeBot = () => {
+  const env = { ...process.env }
+  process.env.TELEGRAM_STAFF_BOT_TOKEN = 'tok'; process.env.TELEGRAM_STAFF_WEBHOOK_SECRET = 'sec'
+  try { return registerStaffBot({ post() {}, get() {} }, { adminDb: db, anthropic, AI_MODEL: 'test', buildUsage, siteUrl: 'https://my.runferry.com', notifyClient, resolveFop, np }) } finally { process.env = env }
+}
+const msg = (chatId, fromId, text) => ({ chat: { id: chatId, type: 'private' }, from: { id: fromId }, text })
+const cb = (chatId, fromId, data) => ({ id: `cb-${Math.random()}`, from: { id: fromId }, data, message: { message_id: 5, chat: { id: chatId, type: 'private' } } })
+
+test('repair through the bot: an NP refusal brings back the SAME button; pressing it again gives one request with a TTN, no orphan', async () => {
+  const bot = makeBot()
+  const chat = 9301
+  anthropic.queue.push(toolCall('propose_create_repair', { phone: '0673833000', centerId: 'cBucha', parcelSize: 'small', complaint: 'не працює кермо', notifyClient: false }), endTurn('Створюю ремонт. Підтвердіть.'))
+  await bot.handleMessage(msg(chat, 111, 'создай ремонт на бучу маленькая посылка не работает руль 0673833000'))
+  const pa = db.get('staffBotSessions', String(chat)).pendingAction
+  assert.equal(pa.type, 'create_repair')
+  const before = Object.keys(db.col('serviceRequests')).length
+  npMode = 'reject'
+  try { await bot.handleCallback(cb(chat, 111, `sb:ok:${pa.id}`)) } finally { npMode = 'ok' }
+  assert.match(lastText(), /ТТН не створено[\s\S]*Заявку теж не створено[\s\S]*Можна повторити тією ж кнопкою/)
+  assert.equal(lastKeyboard().inline_keyboard[0][0].callback_data, `sb:ok:${pa.id}`)
+  assert.equal(Object.keys(db.col('serviceRequests')).length, before, 'після відмови НП заявок не додалось')
+  await bot.handleCallback(cb(chat, 111, `sb:ok:${pa.id}`))
+  assert.match(lastText(), /Ремонт створено/)
+  assert.equal(Object.keys(db.col('serviceRequests')).length, before + 1)
+  assert.ok(db.get('serviceRequests', pa.params.requestId).waybillNumber)
+  assert.equal(db.get('staffBotSessions', String(chat)).currentRequestId, pa.params.requestId)
+})
+
+test('SMS: no answer from the gateway (timeout, journal failure) is «unknown»: no retry button, the limit slot stays taken', async () => {
+  const key = `smsphone_380505550001_${day}`
+  for (const mode of ['timeout', 'throw']) {
+    const { action } = await propose(S.owner, 'propose_send_sms', { phone: '0505550001', text: 'Добрий день! Тест.' })
+    const before = (db.get('staffBotCounters', key) || {}).count || 0
+    notifyMode = mode
+    let r
+    try { r = await core.applyAction(S.owner, action) } finally { notifyMode = 'sent' }
+    assert.equal(r.code, 'SMS_UNKNOWN', mode)
+    assert.match(r.text, /Невідомо, чи пішло SMS[\s\S]*перш ніж надсилати ще раз/)
+    assert.equal(r.retryable, undefined)
+    assert.equal(db.get('staffBotCounters', key).count, before + 1, 'місце в ліміті не звільнено')
+  }
+  // а точна відмова шлюзу місце звільняє
+  const { action } = await propose(S.owner, 'propose_send_sms', { phone: '0505550002', text: 'Добрий день!' })
+  notifyMode = 'failed'
+  let r
+  try { r = await core.applyAction(S.owner, action) } finally { notifyMode = 'sent' }
+  assert.equal(r.code, 'SMS_FAILED')
+  assert.match(r.text, /NOT_ENOUGH_CREDITS/)
+  assert.equal(db.get('staffBotCounters', `smsphone_380505550002_${day}`).count, 0)
+})
+
+test('repair: the template assigned to the center comes first, like the portal button; same-size alternatives are listed', async () => {
+  seedDoc('npTemplates', 'tpl-shared', { ...tplBase, name: 'Загальний малий', serviceCenterId: 'cOther', size: 'small' })
+  seedDoc('npTemplates', 'tpl-small-2', { ...tplBase, name: 'Буча мала 2', serviceCenterId: 'cBucha', size: 'small' })
+  db.set('serviceCenters', 'cBucha', { incomingTtnTemplateId: 'tpl-shared' }, { merge: true })
+  try {
+    const { action } = await propose(S.owner, 'propose_create_repair', { phone: '0673833000', centerId: 'cBucha', parcelSize: 'small', complaint: 'тест', notifyClient: false })
+    assert.equal(action.params.templateId, 'tpl-shared')
+    assert.match(action.summary, /шаблон «Загальний малий», ФОП Тест; є ще: «Буча мала», «Буча мала 2»/)
+    const big = await propose(S.owner, 'propose_create_repair', { phone: '0673833000', centerId: 'cBucha', parcelSize: 'big', complaint: 'тест', notifyClient: false })
+    assert.equal(big.action.params.templateId, 'tpl-big', 'призначений шаблон іншого розміру не заважає')
+  } finally {
+    db.set('serviceCenters', 'cBucha', { incomingTtnTemplateId: null }, { merge: true })
+    db.set('npTemplates', 'tpl-small-2', { active: false }, { merge: true })
+  }
+})
+
+test('repair: an NP refusal during the branch lookup is reported as such, not as «not found»', async () => {
+  npAddrMode = 'fail'
+  try {
+    const { r } = await propose(S.owner, 'propose_create_repair', { phone: '0673833000', centerId: 'cBucha', parcelSize: 'small', complaint: 'тест', city: 'Буча', warehouse: '3' })
+    assert.match(r.error, /Нова Пошта не відповіла на пошук населеного пункту \(API key expired\)[\s\S]*ключ НП/)
+  } finally { npAddrMode = 'ok' }
+})
+
+test('conversation focus: an action by another phone moves off the old request; get_client of a client without requests makes him current', async () => {
+  const session = { id: 'chat-focus', messages: [], currentRequestId: 'sr-1' }
+  const n1 = await propose(S.owner, 'propose_add_client_note', { phone: '0631112233', text: 'Новий клієнт' }, session)
+  assert.equal(n1.action.params.requestId, null)
+  assert.deepEqual([session.currentRequestId, session.currentClientPhone], [null, '+380631112233'])
+  const s1 = await propose(S.owner, 'propose_send_sms', { text: 'Добрий день!' }, session)
+  assert.equal(s1.action.params.phone, '+380631112233', '«йому» — новий клієнт, а не клієнт старої заявки')
+  // номер клієнта поточної заявки — дія привʼязується до неї
+  const s2 = { id: 'chat-focus2', messages: [], currentRequestId: 'sr-1' }
+  assert.equal((await propose(S.owner, 'propose_add_client_note', { phone: '067 383 30 00', text: 'Той самий' }, s2)).action.params.requestId, 'sr-1')
+  const s3 = { id: 'chat-focus3', messages: [], currentRequestId: 'sr-1' }
+  await agent.runTool('get_client', { phone: '0631112233' }, ctxOf(S.owner, s3))
+  assert.deepEqual([s3.currentRequestId, s3.currentClientPhone], [null, '+380631112233'])
+  anthropic.queue.push((req) => { assert.match(req.system, /ПОТОЧНИЙ КЛІЄНТ \(контекст розмови\): телефон \+380631112233/); return endTurn('ok') })
+  assert.equal((await core.aiTurn({ session: s3, staff: S.owner, text: 'що ще' })).reply, 'ok')
 })
 
 test('repair ids are readable and dated by Kyiv time', () => {

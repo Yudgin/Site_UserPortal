@@ -6,14 +6,16 @@
 // умеет размер посылки: ТТН делает по шаблону основного специалиста центра).
 //
 // Как и всё в боте, изменения двухфазные: ИИ лишь ПРЕДЛАГАЕТ (propose_*), запись — после «Підтвердити»
-// (applyAgentAction), с повторной проверкой роли, шаблона и лимитов. Неудача SMS или ТТН НЕ возвращает дію
-// с кнопками сама (коды не из RETRYABLE staffBot.js): повтор мог бы послать второе SMS или вторую накладную.
+// (applyAgentAction), с повторной проверкой роли, шаблона и лимитов. Неудача SMS не возвращает дію с кнопками
+// (коды не из RETRYABLE staffBot.js): повтор мог бы послать второе SMS. Ремонт возвращает кнопку (retryable) только
+// когда ТТН точно нет и свежая заявка откачена; исход «неизвестно» (ответ НП потерян) — без кнопки, с меткой npAttempt.
 //
 // Где что хранится:
 //  • заметка — лента клиента clientHistory/hn_<uuid> (схема — runferry-briefs/onec/client-history-migration-
 //    2026-10-18.md, раздел 3: kind 'note', sub 'staff'); в 1С не пишется;
-//  • SMS — существующий notifyClient (журнал notifications, smsOnly — без мессенджеров, ключ tg-<id дії>) +
-//    отметка clientHistory/nt_<id журнала> (kind 'message', sub 'sms'); дневные лимиты — staffBotCounters;
+//  • SMS — существующий notifyClient (журнал notifications, smsOnly — без мессенджеров) + отметка
+//    clientHistory/nt_<id журнала> (kind 'message', sub 'sms'); одна отправка на дію — claimPending; дневные
+//    лимиты — staffBotCounters; «неизвестно, ушло ли» (таймаут шлюза) не выдаётся за «не отправлено»;
 //  • ремонт — заявка serviceRequests/sr-tg-<ггммдд>-<XXXX> и ТТН «до сервісу» модулем НП (saveInternetDocument)
 //    по шаблону центра npTemplates (scenario 'incoming', size small|big) → waybillNumber; отметка
 //    clientHistory/np_<ТТН> (kind 'ttn', sub 'to_us'); по желанию — SMS клиенту с номером ТТН.
@@ -21,7 +23,7 @@
 import crypto from 'crypto'
 import { normPhone } from './phone.js'
 import { smsSegments } from './chatInvitePrompt.js'
-import { npCall, saveInternetDocument, normalizeCost, DEFAULT_COST } from './novaPoshtaTtn.js'
+import { npCall, npErr, saveInternetDocument, normalizeCost, DEFAULT_COST } from './novaPoshtaTtn.js'
 import { getFop } from './fops.js'
 import { clip, newId, nowIso } from './estimateEngine.js'
 
@@ -36,6 +38,8 @@ export const COMPLAINT_MAX_LEN = 2000
 const HISTORY_SHOWN = 15
 const POSTOMAT_TYPE = '95dc212d-479c-4ffb-a8ab-8c1b9073d0bc' // поштомати — не для корабликів (як у порталі)
 const RU_ONLY = /[ыэъё]/i // літери, яких немає в українській: клієнтський текст — українською
+// Помилки, за яких шлюз міг уже прийняти SMS (немає відповіді): таймаут, обрив звʼязку, 5xx.
+const UNKNOWN_SEND = /timeout|timed out|ECONNRESET|ECONNABORTED|ETIMEDOUT|socket hang up|network|aborted|status code 5\d\d/i
 export const SIZE_LABELS = { small: 'мала', big: 'велика' }
 // Текст SMS клієнту після створення ТТН ({ttn} — номер). Показується власнику в картці перед підтвердженням.
 export const REPAIR_SMS_TEMPLATE = 'RunFerry: заявку на ремонт прийнято. ТТН для відправки кораблика Новою Поштою: {ttn}.'
@@ -106,20 +110,26 @@ export function createStaffAgent(deps) {
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
   }
 
-  // Клієнт дії: явний телефон → заявка (requestId або поточна заявка розмови). Телефон і заявка разом мають збігатися.
+  // Клієнт дії: явний телефон і/або явна заявка (разом мають збігатися) → поточна заявка розмови (з номером — лише якщо
+  // це той самий клієнт) → поточний клієнт розмови (session.currentClientPhone).
   const resolveClient = async (p, session) => {
     const rawPhone = String(p.phone || '').trim()
     let phone = rawPhone ? normPhone(rawPhone) : ''
     if (rawPhone && !phone) return { error: 'Не вдалося розпізнати номер телефону. Вкажіть його як 067 123 45 67.' }
-    const reqId = String(p.requestId || '').trim() || (!phone && session && session.currentRequestId ? String(session.currentRequestId) : '')
+    const explicitReq = String(p.requestId || '').trim()
     let sr = null
-    if (reqId) {
-      sr = await getDoc('serviceRequests', reqId)
+    if (explicitReq) {
+      sr = await getDoc('serviceRequests', explicitReq)
       if (!sr && !phone) return { error: 'Заявку не знайдено.' }
+    } else if (session && session.currentRequestId) {
+      const cur = await getDoc('serviceRequests', String(session.currentRequestId))
+      if (cur && (!phone || normPhone(cur.clientPhone) === phone)) sr = cur
     }
     const srPhone = sr ? normPhone(sr.clientPhone) : ''
-    if (phone && sr && srPhone && srPhone !== phone) return { error: `Телефон ${fmtPhone(phone)} не збігається з телефоном заявки (${fmtPhone(srPhone)}). Уточніть, про якого клієнта йдеться.` }
+    if (phone && explicitReq && sr && srPhone && srPhone !== phone) return { error: `Телефон ${fmtPhone(phone)} не збігається з телефоном заявки (${fmtPhone(srPhone)}). Уточніть, про якого клієнта йдеться.` }
     if (!phone) phone = srPhone
+    // Поточний клієнт розмови (get_client без заявок, попередня дія агента) — коли немає ні номера, ні заявки.
+    if (!phone && !sr && session && session.currentClientPhone) phone = normPhone(session.currentClientPhone)
     if (!phone) return { error: sr ? 'У заявки немає телефону клієнта — вкажіть номер.' : 'Вкажіть телефон клієнта або заявку.' }
     return { phone, sr, requestId: sr ? sr.id : null }
   }
@@ -175,6 +185,11 @@ export function createStaffAgent(deps) {
     const reqs = found && !found.error ? found.requests : []
     const names = [...new Set([...reqs.map((r) => r.clientName), ...full.map((r) => r.clientName)].filter(Boolean))]
     const addr = full.find((r) => r.clientCityRef && r.clientWarehouseRef)
+    // Тепер розмова — про цього клієнта: «йому», «запиши» без номера стосуються його (і його останньої заявки).
+    if (session) {
+      session.currentRequestId = who.requestId || (reqs[0] && reqs[0].id) || null
+      session.currentClientPhone = who.phone
+    }
     return {
       phone: who.phone,
       phoneFormatted: fmtPhone(who.phone),
@@ -220,7 +235,11 @@ export function createStaffAgent(deps) {
     refs.forEach((r, i) => { const n = snaps[i].exists ? Number(snaps[i].data().count) || 0 : 0; tx.set(r, { count: Math.max(0, n - 1), updatedAt: nowIso() }, { merge: true }) })
   }).catch((e) => console.error('staffAgent release:', e && e.message))
 
-  // SMS клієнту: ліміт → notifyClient (лише SMS, ключ ідемпотентності) → відмітка в стрічці. Не кидає винятків.
+  // SMS клієнту: ліміт → notifyClient (лише SMS) → відмітка в стрічці. Не кидає винятків. Одна відправка на дію —
+  // за рахунок claimPending (дію застосовує рівно один обробник); clientKey робить журнал ідемпотентним лише для SMS
+  // із заявкою (notifyClient будує стабільний id журналу тільки за наявності serviceRequestId).
+  // unknown — шлюз не відповів (таймаут, обрив) або журнал упав уже після відправки: SMS могло піти. Тоді місце в
+  // ліміті не звільняємо, а власнику кажемо перевірити, а не «можна ще раз» — інакше клієнт отримав би друге платне SMS.
   const sendSmsNow = async ({ staff, phone, text, requestId, clientKey }) => {
     if (!notifyClient) return { status: 'failed', error: 'SMS не налаштовано на сервері' }
     const keys = smsKeys(phone)
@@ -228,26 +247,33 @@ export function createStaffAgent(deps) {
     try { res = await reserve(keys, [LIMITS.smsPerDay, LIMITS.smsPerPhoneDay]) } catch (e) { return { status: 'failed', error: 'не вдалося перевірити ліміт SMS' } }
     if (!res.ok) return { status: 'limit', error: res.over === 0 ? `денний ліміт SMS через бота (${LIMITS.smsPerDay}) вичерпано` : `ліміт ${LIMITS.smsPerPhoneDay} SMS на добу на цей номер вичерпано` }
     let rec
+    let threw = false
     try {
       rec = await notifyClient({ event: 'custom', smsOnly: true, phone, text, serviceRequestId: requestId || null, by: staff.email || staff.uid, clientKey, meta: { source: 'staff-bot' } })
     } catch (e) {
+      threw = true
       rec = { status: 'failed', error: (e && e.message) || 'помилка надсилання' }
     }
-    const sentNow = rec && rec.status === 'sent' && !rec.skipped
-    if (!sentNow) await release(keys)
+    rec = rec || { status: 'failed', error: 'порожня відповідь' }
+    const sentNow = rec.status === 'sent' && !rec.skipped
+    rec.unknown = !sentNow && !rec.skipped && (threw || UNKNOWN_SEND.test(String(rec.error || '')))
+    if (!sentNow && !rec.unknown) await release(keys)
     if (sentNow && rec.id) {
       await writeHistorySoft(`nt_${rec.id}`, {
         phone, kind: 'message', sub: 'sms', direction: 'out', text: `SMS: ${text}`, author: authorOf(staff),
         source: { sys: 'notify', coll: 'notifications', id: rec.id }, requestId, refs: { notificationId: rec.id },
       })
     }
-    return rec || { status: 'failed', error: 'порожня відповідь' }
+    return rec
   }
 
   // ---- Нова Пошта: населений пункт і відділення клієнта ----
+  // Відмова самої НП (ключ ФОП, збій) — окремим текстом, а не «не знайдено», щоб не виправляли назву міста даремно.
+  const npRefused = (r, what) => `Нова Пошта не відповіла на ${what} (${npErr(r, 'немає відповіді')}). Перевірте ключ НП у ФОП шаблону або спробуйте пізніше.`
   const resolveNpAddress = async (apiKey, { city, area, warehouse }) => {
     const r = await np(apiKey, 'Address', 'searchSettlements', { CityName: city, Limit: 20 })
-    const all = (r && r.success && Array.isArray(r.data) && r.data[0] && Array.isArray(r.data[0].Addresses)) ? r.data[0].Addresses : []
+    if (!r || r.success !== true) return { error: npRefused(r, 'пошук населеного пункту') }
+    const all = (Array.isArray(r.data) && r.data[0] && Array.isArray(r.data[0].Addresses)) ? r.data[0].Addresses : []
     let list = all.filter((a) => a && a.DeliveryCity)
     // «Київська область», «Київська обл.» → «київська» (у НП Area — лише назва). \b у JS не працює з кирилицею.
     const areaKey = norm(area).replace(/област[ьіи]|обл\./g, '').trim()
@@ -258,7 +284,8 @@ export function createStaffAgent(deps) {
     const c = cands[0]
     const others = cands.slice(1, 4).map((x) => x.Present).filter(Boolean)
     const w = await np(apiKey, 'Address', 'getWarehouses', { CityRef: c.DeliveryCity, FindByString: '', Limit: 5000 })
-    const whs = ((w && w.success && Array.isArray(w.data)) ? w.data : []).filter((x) => x
+    if (!w || w.success !== true) return { error: npRefused(w, 'запит відділень') }
+    const whs = (Array.isArray(w.data) ? w.data : []).filter((x) => x
       && String(x.TypeOfWarehouse || '') !== POSTOMAT_TYPE && !/поштомат|почтомат/i.test(`${x.Description || ''} ${x.DescriptionRu || ''}`))
     const num = (String(warehouse).match(/\d+/) || [])[0]
     const wh = num ? whs.find((x) => String(x.Number) === num) : whs.find((x) => norm(x.Description).includes(norm(warehouse)))
@@ -270,18 +297,22 @@ export function createStaffAgent(deps) {
   }
 
   // ---- Шаблон посилки «до сервісу» центру ----
+  // Як кнопка «ТТН: на ремонт» у картці заявки: першим — шаблон, призначений центру (serviceCenters.incomingTtnTemplateId,
+  // його обирають з усіх шаблонів), далі — шаблони «до сервісу» з цим центром. Розмір фільтрує обидва.
   const pickTemplate = async (center, size) => {
+    const usable = (t) => !!t && (t.scenario || 'incoming') === 'incoming' && t.active !== false
+    const designated = center.incomingTtnTemplateId ? await getDoc('npTemplates', center.incomingTtnTemplateId) : null
     const snap = await col('npTemplates').where('serviceCenterId', '==', center.id).get()
-    const all = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
-      .filter((t) => (t.scenario || 'incoming') === 'incoming' && t.active !== false)
+    const own = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((t) => usable(t) && (!designated || t.id !== designated.id))
       .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'uk'))
+    const all = [...(usable(designated) ? [designated] : []), ...own]
     const page = `${siteUrl}/np-templates`
     if (!all.length) return { error: `Для центру «${center.name}» немає шаблону посилки «до сервісу». Заведіть його на порталі — «Шаблони посилок» (сценарій «Приймання кораблика», центр ${center.name}, розмір мала або велика, ФОП з ключем НП): ${page}` }
     const pool = size ? all.filter((t) => t.size === size) : all
     if (size && !pool.length) return { error: `Для центру «${center.name}» немає шаблону розміру «${SIZE_LABELS[size]}». Є: ${all.map((t) => `«${t.name}» (${SIZE_LABELS[t.size] || t.size})`).join(', ')}. Додати: ${page}` }
     const sizes = [...new Set(pool.map((t) => t.size))]
     if (!size && sizes.length > 1) return { error: 'Уточніть розмір посилки: мала чи велика?' }
-    return { tpl: pool[0] }
+    return { tpl: pool[0], others: pool.slice(1) }
   }
   const npOfTemplate = (tpl) => {
     const fop = tpl.fopId ? resolveFop(tpl.fopId) : null
@@ -469,7 +500,7 @@ export function createStaffAgent(deps) {
       `• клієнт: ${clientName}, ${fmtPhone(phone)}`,
       `• скарга: ${clip(complaint, 300)}${complaint.length > 300 ? '…' : ''}`,
       boat ? `• кораблик: ${boat}` : null,
-      `• посилка: ${SIZE_LABELS[tpl.size] || tpl.size} (шаблон «${tpl.name}»)`,
+      `• посилка: ${SIZE_LABELS[tpl.size] || tpl.size} (шаблон «${tpl.name}»${npOk.fop && npOk.fop.name ? `, ${npOk.fop.name}` : ''}${picked.others && picked.others.length ? `; є ще: ${picked.others.map((t) => `«${t.name}»`).join(', ')}` : ''})`,
       `• ТТН до сервісу: ${route}; доставку оплачує ${payerIsSender ? 'відправник' : 'отримувач (сервіс)'}`,
       addr && addr.otherCities && addr.otherCities.length ? `  (є й інші населені пункти з такою назвою: ${addr.otherCities.join('; ')} — якщо не той, назвіть область)` : null,
       `• оголошена вартість: ${cost} грн`,
@@ -508,7 +539,10 @@ export function createStaffAgent(deps) {
       summary: prep.summary, createdAt: nowIso(),
     }
     ctx.pending.value = action
-    if (prep.requestId) session.currentRequestId = prep.requestId
+    // Фокус розмови — на цьому клієнті: заявка дії (якщо є) або лише номер. Заявка іншого клієнта перестає бути
+    // поточною, щоб наступне «надішли йому» не пішло не тому. Новий ремонт стане поточним після підтвердження.
+    session.currentRequestId = prep.requestId || null
+    session.currentClientPhone = prep.params.phone
     return { ok: true, pendingConfirmation: true, summary: action.summary, note: 'Дію підготовлено. Власник має підтвердити її кнопкою під повідомленням.' }
   }
 
@@ -540,6 +574,9 @@ export function createStaffAgent(deps) {
     if (rec.status === 'limit') return fail('LIMIT', `SMS не надіслано: ${rec.error}.`)
     // Той самий ключ уже надіслано або саме надсилається іншим викликом (журнал notifications ідемпотентний).
     if (rec.skipped) return { ok: true, code: 'DUPLICATE', text: 'ℹ️ Це SMS уже надіслано (або саме надсилається) — повторно не надсилаю.' }
+    if (rec.unknown) {
+      return { ok: false, code: 'SMS_UNKNOWN', text: `⚠️ Невідомо, чи пішло SMS: шлюз не відповів (${rec.error}). Перевірте журнал оповіщень${p.requestId ? ' у картці заявки' : ''}, перш ніж надсилати ще раз.` }
+    }
     if (rec.status !== 'sent') return fail('SMS_FAILED', `SMS не надіслано: ${rec.error || 'помилка шлюзу'}. Можна попросити надіслати ще раз.`)
     return { ok: true, code: 'SENT', text: `✅ SMS надіслано на ${fmtPhone(p.phone)}${p.clientName ? ` (${p.clientName})` : ''}, ${p.segments || smsSegments(p.text)} SMS.` }
   }
@@ -569,16 +606,23 @@ export function createStaffAgent(deps) {
       ...(p.boat ? { boat: p.boat } : {}),
       complaint: p.complaint, parcelSize: p.size || null, npTemplateId: tpl.id,
     }
-    const step = await adminDb.runTransaction(async (tx) => {
-      const s = await tx.get(srRef)
-      if (s.exists) return { existing: s.data() }
-      const c = await tx.get(cRef)
-      const n = c.exists ? Number(c.data().count) || 0 : 0
-      if (n >= LIMITS.repairsPerDay) return { limit: true }
-      tx.set(cRef, { count: n + 1, updatedAt: now }, { merge: true })
-      tx.set(srRef, doc)
-      return { created: true }
-    })
+    let step
+    try {
+      step = await adminDb.runTransaction(async (tx) => {
+        const s = await tx.get(srRef)
+        if (s.exists) return { existing: s.data() }
+        const c = await tx.get(cRef)
+        const n = c.exists ? Number(c.data().count) || 0 : 0
+        if (n >= LIMITS.repairsPerDay) return { limit: true }
+        tx.set(cRef, { count: n + 1, updatedAt: now }, { merge: true })
+        tx.set(srRef, doc)
+        return { created: true }
+      })
+    } catch (e) {
+      // До Нової Пошти не дійшли: повтор тієї ж дії безпечний (та сама заявка, той самий id).
+      console.error('staffAgent repair create:', id, e && e.message)
+      return { ...fail('ERROR', 'Не вдалося записати заявку (збій бази). ТТН не створювалась.'), retryable: true }
+    }
     if (step.limit) return fail('LIMIT', `Денний ліміт створення ремонтів через бота (${LIMITS.repairsPerDay}) вичерпано — нічого не створено.`)
     // Чужа заявка з тим самим номером (збіг випадкового хвоста) — не «дубль», а відмова без змін.
     if (step.existing && (step.existing.createdVia !== 'telegram-bot' || step.existing.clientPhone !== p.phone)) {
@@ -587,11 +631,37 @@ export function createStaffAgent(deps) {
     if (step.existing) {
       if (step.existing.waybillNumber) return { ok: true, code: 'DUPLICATE', text: `ℹ️ Ремонт уже створено: заявка ${id}, ТТН ${step.existing.waybillNumber}. Повторно не створюю.\n${link}` }
       if (step.existing.npAttempt) return fail('TTN_UNKNOWN', `Заявку ${id} створено, але чи створилась ТТН — невідомо (попередня спроба обірвалась). Перевірте кабінет Нової Пошти; ТТН можна створити в картці заявки.\n${link}`)
-      // Заявка є, а ТТН точно не створена (Нова Пошта відмовила) — пробуємо ТТН ще раз.
+      // Заявка є, а ТТН точно не створена (попередній відкат не вдався) — пробуємо ТТН ще раз.
+    }
+    // Відкат свіжої заявки, коли ТТН ТОЧНО немає: прибрати заявку (лише нашу і без ТТН) і повернути місце в ліміті —
+    // щоб відмова НП не лишала заявки-сироти «нова, без ТТН», а повтор тією ж кнопкою створив усе з нуля.
+    const rollback = async () => {
+      try {
+        await adminDb.runTransaction(async (tx) => {
+          const s = await tx.get(srRef)
+          const c = await tx.get(cRef)
+          const cur = s.exists ? s.data() : null
+          if (!cur || cur.createdVia !== 'telegram-bot' || cur.waybillNumber) return
+          tx.delete(srRef)
+          if (step.created && c.exists) tx.set(cRef, { count: Math.max(0, (Number(c.data().count) || 0) - 1), updatedAt: nowIso() }, { merge: true })
+        })
+        return true
+      } catch (e) {
+        console.error('staffAgent repair rollback:', id, e && e.message)
+        return false
+      }
     }
 
     // 2) ТТН «до сервісу». Мітка спроби: якщо відповідь НП загубиться, повтор не створить другу накладну.
-    await srRef.set({ npAttempt: { at: nowIso(), by: staff.email || staff.uid }, updatedAt: nowIso() }, { merge: true })
+    try {
+      await srRef.set({ npAttempt: { at: nowIso(), by: staff.email || staff.uid }, updatedAt: nowIso() }, { merge: true })
+    } catch (e) {
+      console.error('staffAgent repair mark:', id, e && e.message)
+      const rb = await rollback()
+      return rb
+        ? { ...fail('ERROR', 'Не вдалося підготувати ТТН (збій бази). Заявку не створено.'), retryable: true }
+        : fail('ERROR', `Не вдалося підготувати ТТН (збій бази). Заявка ${id} лишилась без ТТН — створіть ТТН у картці заявки.\n${link}`)
+    }
     let out
     try {
       out = await saveInternetDocument({
@@ -606,12 +676,15 @@ export function createStaffAgent(deps) {
     }
     if (out.problem || !out.ttn) {
       const sure = !!(out.problem && out.problem.noDocument)
-      if (sure) await srRef.set({ npAttempt: null, updatedAt: nowIso() }, { merge: true }).catch(() => {})
       console.error('staffAgent ttn:', id, out.problem ? out.problem.code || 'problem' : 'no number')
       const why = out.problem ? out.problem.message : 'Нова Пошта не повернула номер'
-      return sure
-        ? fail('TTN_FAILED', `Заявку ${id} створено, але ТТН не створено: ${why}. Створіть ТТН у картці заявки або попросіть ще раз.\n${link}`)
-        : fail('TTN_UNKNOWN', `Заявку ${id} створено, але відповідь Нової Пошти не отримано (${why}). Перевірте кабінет НП, перш ніж створювати ТТН повторно.\n${link}`)
+      if (!sure) return fail('TTN_UNKNOWN', `Заявку ${id} створено, але відповідь Нової Пошти не отримано (${why}). Перевірте кабінет НП, перш ніж створювати ТТН повторно; ТТН можна створити в картці заявки.\n${link}`)
+      // Накладної точно немає: відкат заявки, і та сама кнопка повторить усе (з тим самим номером заявки).
+      if (await rollback()) {
+        return { ...fail('TTN_FAILED', `ТТН не створено: ${why}. Заявку теж не створено — нічого не змінилось. Якщо причина в шаблоні «${tpl.name}», виправте його на порталі й повторіть.`), retryable: true }
+      }
+      await srRef.set({ npAttempt: null, updatedAt: nowIso() }, { merge: true }).catch(() => {})
+      return fail('TTN_FAILED', `ТТН не створено: ${why}. Заявка ${id} лишилась без ТТН — створіть ТТН у картці заявки.\n${link}`)
     }
     const ttn = String(out.ttn)
     try {
@@ -636,8 +709,10 @@ export function createStaffAgent(deps) {
     if (p.notify) {
       const rec = await sendSmsNow({ staff, phone: p.phone, text: String(p.smsTemplate || REPAIR_SMS_TEMPLATE).replace('{ttn}', ttn), requestId: id, clientKey: `tg-${action.id}-ttn` })
       smsLine = rec.status === 'sent'
-        ? '\nSMS клієнту з номером ТТН надіслано.'
-        : `\n⚠️ SMS клієнту не надіслано: ${rec.error || 'помилка'} — повідомте номер ТТН іншим способом.`
+        ? (rec.skipped ? '\nSMS клієнту з номером ТТН уже надсилалось.' : '\nSMS клієнту з номером ТТН надіслано.')
+        : rec.unknown
+          ? `\n⚠️ Невідомо, чи пішло SMS клієнту (шлюз не відповів: ${rec.error}) — перевірте журнал оповіщень у картці заявки, перш ніж повідомляти номер ТТН ще раз.`
+          : `\n⚠️ SMS клієнту не надіслано: ${rec.error || 'помилка'} — повідомте номер ТТН іншим способом.`
     }
     return {
       ok: true, code: 'CREATED',

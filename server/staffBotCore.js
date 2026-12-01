@@ -374,7 +374,9 @@ export function createStaffBotCore(deps) {
     `Сьогодні ${new Date().toISOString().slice(0, 10)}. Співробітник: ${staff.name} (${ROLE_LABELS[staff.role] || staff.role}).`,
     session.currentRequestId
       ? `ПОТОЧНА ЗАЯВКА (контекст розмови): id=${session.currentRequestId}. Слова «туди», «в неї», «цю заявку», «йому» стосуються саме її — не шукай заново, якщо співробітник не назвав іншого клієнта.`
-      : 'Поточної заявки в контексті ще немає.',
+      : session.currentClientPhone
+        ? `ПОТОЧНИЙ КЛІЄНТ (контекст розмови): телефон ${session.currentClientPhone}. «Йому», «клієнту» — це він; поточної заявки немає (його заявки — через find_requests за цим телефоном).`
+        : 'Поточної заявки в контексті ще немає.',
     session.pendingAction && session.pendingAction.summary
       ? `ОЧІКУЄ ПІДТВЕРДЖЕННЯ (ще НЕ виконано): «${session.pendingAction.summary}». Якщо співробітник виправляє її (інша сума, назва, заявка) — запропонуй нову дію через propose_*, вона замінить цю. Не став питань «так/ні» про щось інше, поки ця дія висить: відповідь «так» підтверджує саме нову пропозицію.`
       : null,
@@ -419,11 +421,13 @@ export function createStaffBotCore(deps) {
     if (agent.handles(name)) return agent.runTool(name, p, ctx)
     if (name === 'find_requests') {
       const r = await findRequests(staff, p)
+      session.currentClientPhone = null // розмова перейшла до заявок — «поточний клієнт» агента більше не діє
       if (!r.error && r.requests.length === 1) session.currentRequestId = r.requests[0].id
       return r
     }
     if (name === 'get_request') {
       const r = await getRequestDetails(staff, String(p.requestId || ''))
+      session.currentClientPhone = null
       if (!r.error) session.currentRequestId = r.request.id
       // Владельцу — и последние записи ленты клиента (нотатки, SMS, ТТН): «агент показывает заметки».
       if (!r.error && agentAllowed(staff) && r.request.clientPhone) {

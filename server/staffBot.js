@@ -24,7 +24,8 @@ const TG_MAX = 4000
 const WORD_CONFIRM_MS = 30 * 60 * 1000
 const BUTTON_CONFIRM_MS = 24 * 60 * 60 * 1000
 // Отказы, после которых ту же дію можно повторить позже (оплата идёт, параллельная правка, техошибка).
-const RETRYABLE = (r) => r.code === 'CONFLICT' || (r.code === 'BLOCKED' && r.reason === 'PAYING') || !r.code
+// retryable — агент владельца сам говорит, что повтор той же дії безопасен (ТТН точно не создана, заявка откачена).
+const RETRYABLE = (r) => r.retryable === true || r.code === 'CONFLICT' || (r.code === 'BLOCKED' && r.reason === 'PAYING') || !r.code
 
 const HELP = [
   'Я помічник по заявках на обслуговування. Пишіть звичайною мовою, наприклад:',
