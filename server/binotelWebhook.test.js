@@ -385,7 +385,7 @@ test('route: журнал записаний ДО відповіді; повіл
   })
 })
 
-test('route: короткий, порожній і прихований номер → {} без жодного читання Firestore', async () => {
+test('route: короткий, порожній і прихований номер → {} без пошуку клієнта (читається лише документ маршрутизації — вмикач пересилання в 1С)', async () => {
   const db = fakeDb({ routing: { scope: 'all', mode: 'route', routeId: 466367 } })
   await withServer(db, async (base) => {
     await settle()
@@ -396,7 +396,7 @@ test('route: короткий, порожній і прихований номе
     }
     const decisions = db.writes.filter((w) => w.coll === 'binotelEvents').map((w) => w.data.decision)
     assert.deepEqual(decisions, ['no-phone', 'no-phone', 'no-phone', 'no-phone'])
-    assert.deepEqual(db.reads, [], 'no Firestore reads for a missing number')
+    assert.deepEqual(db.reads, ['system', 'system', 'system', 'system'], 'no client lookup for a missing number')
   })
 })
 
@@ -780,6 +780,7 @@ const fakeFetch = (responses = [{ status: 200, body: 'OK' }]) => {
   fn.calls = calls
   return fn
 }
+const FORM_H = { 'x-binotel-token': 'test-token', 'content-type': 'application/x-www-form-urlencoded' }
 const TARGET = { url: 'https://1c.test/login/hs/bot/binotel2', user: 'bot', pass: 'p@ss:1' }
 const fwdDeps = (fetchImpl, extra = {}) => ({ forward: { target: TARGET, envDefault: '', fetchImpl, sleep: async () => {}, ...extra } })
 const journalOf = (db) => db.writes.filter((w) => w.coll === 'binotelEvents' && !w.opts?.merge)
@@ -918,7 +919,7 @@ test('binotel2: увімкнено документом — відповідь �
     assert.ok(db.writes.indexOf(res) > db.writes.indexOf(main), 'результат — після основного запису')
     // вихідний і вхідний з того самого числа — теж пересилаються (інше тіло)
     const out = FORM.replace('callType=0', 'callType=1')
-    const r2 = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: out, headers: { 'x-binotel-token': 'test-token' } })
+    const r2 = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: out, headers: FORM_H })
     assert.equal(r2.headers.get('x-runferry-forward'), 'binotel2')
     await r2.json()
     await waitFor(() => f.calls.length === 2)
@@ -964,7 +965,7 @@ test('binotel2: захист від петлі — те саме тіло вдр
   const db = fakeDb({ routing: { scope: 'all', forwardTo1C: true } })
   await withServer(db, async (base) => {
     const post = async (body) => {
-      const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body, headers: { 'x-binotel-token': 'test-token' } })
+      const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body, headers: FORM_H })
       await r.json()
       return r.headers.get('x-runferry-forward')
     }
@@ -979,20 +980,20 @@ test('binotel2: захист від петлі — те саме тіло вдр
   }, 'test-token', fwdDeps(f, { dedupMs: 200 }))
 })
 
-test('binotel2: прихований номер — без читань Firestore до відповіді (вмикач з прогріву), пересилаємо', async () => {
+test('binotel2: прихований номер — без пошуку клієнта, свіжий вмикач з документа, пересилаємо', async () => {
   const f = fakeFetch()
   const db = fakeDb({ routing: { scope: 'all', forwardTo1C: true } })
   await withServer(db, async (base) => {
     await settle()
     db.reads.length = 0 // прогрів system/binotelRouting при реєстрації
-    const body = 'requestType=apiCallSettings&externalNumber=&pbxNumber=0443338049&callType=0'
-    const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body, headers: { 'x-binotel-token': 'test-token' } })
+    const body = 'requestType=apiCallSettings&externalNumber=&pbxNumber=0443338049&companyID=12345&callType=0'
+    const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body, headers: FORM_H })
     assert.deepEqual(await r.json(), {})
     assert.equal(r.headers.get('x-runferry-forward'), 'binotel2')
     await waitFor(() => forwardResultOf(db))
-    assert.deepEqual(db.reads, [], 'жодного читання Firestore')
+    assert.deepEqual(db.reads, ['system'], 'лише документ маршрутизації, без пошуку клієнта')
     assert.equal(journalOf(db)[0].data.decision, 'no-phone')
-    assert.deepEqual(journalOf(db)[0].data.forward, { status: 'pending', toggle: 'cache' })
+    assert.deepEqual(journalOf(db)[0].data.forward, { status: 'pending', toggle: 'doc' })
     assert.equal(f.calls[0].body.toString(), body)
   }, 'test-token', fwdDeps(f))
 })
@@ -1002,7 +1003,7 @@ test('binotel2: помилка 1С — у журналі статус і код,
   // основний запис журналу лягає через 500 мс (довше за бюджет 300 мс — відповідь не чекає), результат — одразу
   const db = fakeDb({ routing: { scope: 'all', forwardTo1C: true }, journalMs: 500 })
   await withServer(db, async (base) => {
-    const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: { 'x-binotel-token': 'test-token' } })
+    const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: FORM_H })
     assert.equal(r.headers.get('x-runferry-forward'), 'binotel2')
     await r.json()
     await waitFor(() => forwardResultOf(db) && journalOf(db).length === 1, 3000)
@@ -1020,7 +1021,7 @@ test('binotel2: помилка 1С — у журналі статус і код,
 test('binotel2: без Firestore — вмикач з env; тіло, яке з’їв глобальний парсер, відновлюється формою', async () => {
   const f = fakeFetch()
   await withServer(null, async (base) => {
-    const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: { 'x-binotel-token': 'test-token' } })
+    const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: FORM_H })
     assert.deepEqual(await r.json(), {})
     assert.equal(r.headers.get('x-runferry-forward'), 'binotel2')
     await waitFor(() => f.calls.length === 1)
@@ -1057,7 +1058,7 @@ test('binotel2: тайм-аут читання маршрутизації — в
   const server = await new Promise((r) => { const s = app.listen(0, () => r(s)) })
   try {
     await new Promise((r) => setTimeout(r, 300)) // прогрів (200 мс) уже прочитав документ
-    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: { 'x-binotel-token': 't' } })
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: { ...FORM_H, 'x-binotel-token': 't' } })
     assert.deepEqual(await r.json(), {})
     assert.equal(r.headers.get('x-runferry-forward'), 'binotel2')
     await waitFor(() => f.calls.length === 1)
@@ -1096,4 +1097,138 @@ test('binotel2: справжній HTTP — локальна «1С» отрим�
       assert.equal(forwardResultOf(db).data.forward.reply, 'Зареєстровано')
     }, 'test-token', { forward: { target, envDefault: '' } })
   } finally { onecServer.close() }
+})
+
+test('binotel2 (ревʼю безпеки): пересилаємо лише невелику плоску форму apiCallSettings; X-Runferry-No-Forward — для перевірок', async () => {
+  const f = fakeFetch()
+  const db = fakeDb({ routing: { scope: 'all', forwardTo1C: true } })
+  await withServer(db, async (base) => {
+    const post = async (body, headers = FORM_H) => {
+      const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body, headers })
+      await r.json()
+      return r.headers.get('x-runferry-forward')
+    }
+    const cases = [
+      [FORM, { 'x-binotel-token': 'test-token', 'content-type': 'text/xml' }, 'content-type'],
+      [FORM.replace('0675499555', '0675499551'), { 'x-binotel-token': 'test-token' }, 'content-type'], // fetch: text/plain
+      // Buffer — fetch не ставить Content-Type, тіло з «{» розбирається як JSON
+      [Buffer.from(JSON.stringify({ requestType: 'apiCallSettings', externalNumber: '0675499552', companyID: '1', callType: '0' })), { 'x-binotel-token': 'test-token' }, 'json'],
+      [`${FORM.replace('0675499555', '0675499553')}&x[y]=1`, FORM_H, 'fields'],
+      [`${FORM.replace('0675499555', '0675499554')}&<?xml version=1`, FORM_H, 'fields'],
+      [FORM.replace('companyID=12345&', ''), FORM_H, 'fields'],
+      [FORM.replace('callType=0', 'callType=7'), FORM_H, 'fields'],
+      [`${FORM.replace('0675499555', '0675499556')}&pad=${'a'.repeat(9000)}`, FORM_H, 'too-big'],
+    ]
+    for (const [body, headers] of cases) assert.equal(await post(body, headers), null)
+    assert.equal(await post(FORM.replace('0675499555', '0675499557'), { ...FORM_H, 'x-runferry-no-forward': '1' }), null)
+    assert.equal(await post(FORM, { ...FORM_H, 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' }), 'binotel2')
+    await waitFor(() => f.calls.length === 1)
+    await settle()
+    const j = journalOf(db).map((w) => w.data.forward)
+    assert.deepEqual(j.slice(0, cases.length).map((x) => [x.status, x.reason]), cases.map(([, , reason]) => ['rejected-body', reason]))
+    assert.deepEqual(j[cases.length], { status: 'suppressed', toggle: 'doc' })
+    assert.equal(j[cases.length + 1].status, 'pending')
+    assert.equal(f.calls[0].init.headers['Content-Type'], 'application/x-www-form-urlencoded; charset=UTF-8')
+  }, 'test-token', fwdDeps(f))
+})
+
+test('binotel2 (ревʼю безпеки): одночасних викликів 1С не більше ліміту — решта skipped-busy; місце звільняється після виклику', async () => {
+  const f = fakeFetch([{ hang: true }, { status: 200 }])
+  const db = fakeDb({ routing: { scope: 'all', forwardTo1C: true } })
+  await withServer(db, async (base) => {
+    const post = async (n) => {
+      const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM.replace('0675499555', n), headers: FORM_H })
+      await r.json()
+      return r.headers.get('x-runferry-forward')
+    }
+    assert.equal(await post('0675499551'), 'binotel2') // висить до тайм-ауту 150 мс
+    assert.equal(await post('0675499552'), null)
+    await waitFor(() => forwardResultOf(db))
+    assert.equal(await post('0675499553'), 'binotel2', 'після тайм-ауту першого — знову можна')
+    await waitFor(() => f.calls.length === 2)
+    await settle()
+    assert.deepEqual(journalOf(db).map((w) => w.data.forward.status), ['pending', 'skipped-busy', 'pending'])
+    assert.equal(forwardResultOf(db, journalOf(db)[0].id).data.forward.status, 'timeout')
+  }, 'test-token', fwdDeps(f, { maxInflight: 1, timeoutMs: 150 }))
+})
+
+test('binotel2 (ревʼю): повільна петля — те саме тіло не частіше 3 разів за вікно, далі skipped-loop', async () => {
+  const f = fakeFetch()
+  const db = fakeDb({ routing: { scope: 'all', forwardTo1C: true } })
+  await withServer(db, async (base) => {
+    const post = async () => {
+      const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: FORM_H })
+      await r.json()
+      await new Promise((res) => setTimeout(res, 30)) // довше за dedupMs — не «дубль», а повільне коло
+      return r.headers.get('x-runferry-forward')
+    }
+    const got = []
+    for (let i = 0; i < 4; i++) got.push(await post())
+    assert.deepEqual(got, ['binotel2', 'binotel2', 'binotel2', null])
+    await settle()
+    assert.deepEqual(journalOf(db).map((w) => w.data.forward.status), ['pending', 'pending', 'pending', 'skipped-loop'])
+    assert.equal(f.calls.length, 3)
+  }, 'test-token', fwdDeps(f, { dedupMs: 10, loopSlowMs: 10000, loopSlowMax: 3 }))
+})
+
+test('binotel2 (ревʼю): холодний інстанс — документ ще не прочитано, читання довше бюджету → чекаємо його для вмикача, не env', async () => {
+  process.env.BINOTEL_LOOKUP_BUDGET_MS = '100'
+  const { registerBinotelWebhook: reg } = await import('./binotelWebhook.js?cold-forward')
+  delete process.env.BINOTEL_LOOKUP_BUDGET_MS
+  const f = fakeFetch()
+  const db = fakeDb({ routing: { scope: 'all', forwardTo1C: true }, slowMs: 300 })
+  process.env.BINOTEL_WEBHOOK_TOKEN = 't'
+  const app = express()
+  reg(app, { adminDb: db, ...fwdDeps(f) }) // прогрів стартує, але закінчиться лише через 300 мс
+  const server = await new Promise((r) => { const s = app.listen(0, () => r(s)) })
+  try {
+    const t0 = Date.now()
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/binotel/call-settings`, { method: 'POST', body: FORM, headers: { ...FORM_H, 'x-binotel-token': 't' } })
+    assert.deepEqual(await r.json(), {})
+    const took = Date.now() - t0
+    assert.equal(r.headers.get('x-runferry-forward'), 'binotel2')
+    assert.ok(took >= 200 && took < 1200, `took ${took} ms`)
+    await waitFor(() => f.calls.length === 1)
+    await settle()
+    const main = db.writes.find((w) => w.coll === 'binotelEvents' && !w.opts?.merge)
+    assert.equal(main.data.decision, 'routing-timeout')
+    assert.deepEqual(main.data.forward, { status: 'pending', toggle: 'doc' })
+  } finally { server.close(); delete process.env.BINOTEL_WEBHOOK_TOKEN }
+})
+
+test('binotel2 (ревʼю): перемикач діє одразу і для прихованого номера (документ читається на кожен apiCallSettings)', async () => {
+  const f = fakeFetch()
+  const routing = { scope: 'all', forwardTo1C: true }
+  const db = fakeDb({ routing })
+  await withServer(db, async (base) => {
+    const hidden = (n) => `requestType=apiCallSettings&externalNumber=&pbxNumber=0443338049&companyID=12345&callType=0&n=${n}`
+    const post = async (body) => {
+      const r = await fetch(`${base}/api/binotel/call-settings`, { method: 'POST', body, headers: FORM_H })
+      await r.json()
+      return r.headers.get('x-runferry-forward')
+    }
+    await settle() // прогрів прочитав forwardTo1C: true
+    routing.forwardTo1C = false
+    assert.equal(await post(hidden(1)), null, 'вимкнули — прихований номер уже не пересилається')
+    routing.forwardTo1C = true
+    assert.equal(await post(hidden(2)), 'binotel2', 'увімкнули — пересилається одразу')
+    await waitFor(() => f.calls.length === 1)
+    await settle()
+    assert.deepEqual(journalOf(db).map((w) => w.data.forward), [{ status: 'off', toggle: 'doc' }, { status: 'pending', toggle: 'doc' }])
+  }, 'test-token', fwdDeps(f))
+})
+
+test('binotel2 (ревʼю безпеки): відповідь 1С читається не більше 4 КБ — нескінченний потік не вішає і не з’їдає пам’ять', async () => {
+  let pulled = 0
+  const endless = new ReadableStream({
+    pull(c) { pulled++; c.enqueue(new TextEncoder().encode('я'.repeat(512))) },
+  })
+  const fetchImpl = async () => new Response(endless, { status: 200 })
+  const r = await forwardToOnec({ ...TARGET, body: Buffer.from(FORM), fetchImpl, timeoutMs: 2000 })
+  assert.equal(r.status, 'ok')
+  assert.equal(r.reply.length, 500)
+  assert.ok(pulled < 20, `pulled ${pulled} chunks`)
+  // звичайна коротка відповідь — повністю
+  const r2 = await forwardToOnec({ ...TARGET, body: Buffer.from(FORM), fetchImpl: async () => new Response('Зареєстровано', { status: 200 }) })
+  assert.equal(r2.reply, 'Зареєстровано')
 })
