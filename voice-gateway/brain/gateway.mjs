@@ -24,7 +24,7 @@ import readline from 'node:readline'
 import { Writable } from 'node:stream'
 import { loadConfig, extUri, isOff, portsError, NO_ANSWER_MODES, CLIENT_PROMPT_KEYS, DS_PROMPT_KEYS, AFTER_HOURS_REQUIRED, DUTY_REQUIRED } from './config.mjs'
 import { startEngine } from './engine.mjs'
-import { createDispatcher, callerAllowed, managerCaller, externalCallbackOn, maskNumber } from './flow.mjs'
+import { createDispatcher, callerListed, managerCaller, externalCallbackOn, maskNumber } from './flow.mjs'
 import { makeCallbackStore, resolveManagers, isInternalKey, partyKey, managerGroupOf, strictPhone } from './callbacks.mjs'
 import { buildCard } from './card.mjs'
 import { makeTts, readWavInfo, isTelephonyWav } from './tts.mjs'
@@ -506,7 +506,7 @@ async function main() {
   let promptsBusy = false
   // Клієнтські фрази 80–83 шлюз синтезує лише як ПРОБНІ (VG_CLIENT_SYNTH=trial) і лише для тестових номерів
   // (VG_ALLOWED_CALLERS непорожній) — правило власника «аудіо лише після погодження текстів»
-  const clientTrial = config.clientSynth === 'trial' && config.allowedCallers.length > 0
+  const clientTrial = config.clientSynth === 'trial' && (config.allowedCallers.length > 0 || config.allowAll === true)
   if (config.clientSynth === 'trial' && !clientTrial) warn('VG_CLIENT_SYNTH=trial без VG_ALLOWED_CALLERS — клиентские фразы 80–83 не синтезирую (проба — только на тестовых номерах)')
   // «‖» у текстах черновика — пауза диктора; синтез отримує звичайні речення
   const promptText = (k) => {
@@ -790,8 +790,8 @@ async function main() {
   const nightLine = afterHoursLine(config, { stt: !!stt })
   if (nightLine) status(nightLine)
   const internal = config.allowedInternal.length ? `внутренние ${config.allowedInternal.join(', ')}` : 'внутренние'
-  if (!config.allowedCallers.length && config.answerScope === 'test') status('ВНИМАНИЕ: список разрешённых звонящих пуст — все внешние звонки получат «занято» и пойдут дальше по сценарию Binotel. Задайте VG_ALLOWED_CALLERS или --allow.')
-  status(`разрешены: ${config.allowedCallers.join(', ') || 'никто'} + ${internal} + менеджеры; синтез ${config.ttsEnabled ? 'вкл' : 'выкл'}; поиск ${config.lookupEnabled ? 'вкл' : 'выкл'}${config.genericCardFile ? '; общая карточка есть' : ''}${config.trace ? '; трасса вкл' : ''}`)
+  if (!config.allowedCallers.length && !config.allowAll && config.answerScope === 'test') status('ВНИМАНИЕ: список разрешённых звонящих пуст — все внешние звонки получат «занято» и пойдут дальше по сценарию Binotel. Задайте VG_ALLOWED_CALLERS или --allow.')
+  status(`разрешены: ${config.allowAll ? `ВСЕ внешние (VG_ALLOW_ALL)${config.allowedCallers.length ? `, тестовые ${config.allowedCallers.join(', ')}` : ''}` : config.allowedCallers.join(', ') || 'никто'} + ${internal} + менеджеры; синтез ${config.ttsEnabled ? 'вкл' : 'выкл'}; поиск ${config.lookupEnabled ? 'вкл' : 'выкл'}${config.genericCardFile ? '; общая карточка есть' : ''}${config.trace ? '; трасса вкл' : ''}`)
 
   // ---------- рушій: запуск і перезапуск після падіння ----------
   // Упав сам (не Ctrl+C) — журналимо незавершені дзвінки як aborted і за RESTART_MS піднімаємо новий рушій із
@@ -946,8 +946,8 @@ async function main() {
           const mc = managerCaller(ev, config)
           if (mc?.external && !externalCallbackOn(config)) status(`входящий с внешнего номера менеджера ${maskNumber(ev.number) || '?'} — отклоняю (486): перезвон с внешних номеров выключен${gcid}`)
           else if (mc) status(`входящий от менеджера ${clean(ev.number || '?', 40)} — перезвон клиенту${mc.external ? ' (нужен PIN)' : ''}${gcid}`)
-          else if (callerAllowed(ev, config)) status(`входящий: ${clean(ev.number || ev.from || '?', 40)}${ev.name ? ` «${clean(ev.name, 60)}»` : ''}${gcid}`)
-          else status(`${config.answerScope === 'test' ? 'входящий с номера не из списка' : 'входящий клиент'}: ${maskNumber(ev.number) || '?'}${gcid}`) // чужих не показуємо повністю
+          else if (callerListed(ev, config)) status(`входящий: ${clean(ev.number || ev.from || '?', 40)}${ev.name ? ` «${clean(ev.name, 60)}»` : ''}${gcid}`)
+          else status(`${config.answerScope === 'test' && !config.allowAll ? 'входящий с номера не из списка' : 'входящий клиент'}: ${maskNumber(ev.number) || '?'}${gcid}`) // не тестових не показуємо повністю (і з VG_ALLOW_ALL)
           synthPrompts() // якщо якоїсь фрази ще немає — ще спроба синтезу (не частіше раз на хвилину)
           break
         }

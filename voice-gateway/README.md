@@ -498,8 +498,11 @@ VG_ENGINE_PATH=voice-gateway/engine/sip-engine-ai VG_NO_ANSWER_MODE=ai VG_MANAGE
 **Кого берёт шлюз** — `VG_ANSWER_SCOPE`: `test` (по умолчанию) — только `VG_ALLOWED_CALLERS`; `night` — ночью всех
 клиентов, днём только тестовые; `all` — всех всегда. `night`/`all` включаются, только если ночной режим готов (все
 обязательные записи на месте), иначе шлюз предупреждает и остаётся на `test`. Номер не из тестового списка в журнале и
-консоли — маской. **Переключать все звонки Binotel на 901 — не здесь**: это делает сессия «1С телефония миграция» по
-слову владельца (`system/binotelRouting`).
+консоли — маской (и при `VG_ALLOW_ALL=1`: полностью видны только номера из `VG_ALLOWED_CALLERS`). `VG_ALLOW_ALL=1`
+(решение владельца 02.12, на VPS с 02:08) — брать всех всегда, как `all`; ночное меню при нём сначала включать как
+`VG_AFTER_HOURS_MENU=test` — меню слышат только тестовые номера, остальные ночью говорят с ИИ, как раньше.
+**Переключать все звонки Binotel на 901 — не здесь**: это делает сессия «1С телефония миграция» по слову владельца
+(`system/binotelRouting`).
 
 **ElevenLabs.** Описание инструмента `save_question_for_manager` (поле `urgent`: «невідкладне», слово «термінове» не
 говорить) изменилось — после выкатки обновить агента: `node voice-gateway/brain/ai-setup-elevenlabs.mjs --apply`.
@@ -614,7 +617,7 @@ Firestore не нужны (`--no-tts --no-lookup --card`). Журналы — в
 | | `VG_DS_LEAD_URI` | `sip:{national}@{server};transport=udp` — шаблон набора мобильного ведущего; ключ должен быть в `VG_MANAGERS` |
 | | `VG_DS_TALKED_WAV`, `VG_DS_CALLED_WAV`, `VG_DS_GENERAL_WAV` и соответствующие `VG_DS_*_SHORT_WAV` | не заданы — фразы 13/14/15; нет 13/14 — используется 15 |
 | | `VG_DS_FAILED_WAV`, `VG_DS_NO_AI_WAV`, `VG_DS_NO_AI_SHORT_WAV` | не заданы — фразы 16 и 17 (полная / короткая) |
-| | `VG_AFTER_HOURS_MENU`, `VG_PROMPTS_DIR` | 0, тека записей Mila в `runferry-briefs` — `1`: ночное меню «натисніть один» (только с `VG_ANSWER_MODE=ai` и `VG_GREETING=brand`, только записанные WAV) |
+| | `VG_AFTER_HOURS_MENU`, `VG_PROMPTS_DIR` | 0, тека записей Mila в `runferry-briefs` — `1`: ночное меню «натисніть один» (только с `VG_ANSWER_MODE=ai` и `VG_GREETING=brand`, только записанные WAV); `test` — меню только тестовым номерам |
 | | `VG_DUTY`, `VG_DUTY_TZ` | пусто, `Europe/Berlin` — дежурства: `mon-fri 17:00-20:00=0500000002; sat-sun 10:00-20:00=0500000002` (часы — в поясе дежурного, через `=` — ключи из `VG_MANAGERS` по очереди, конец раньше начала — смена через полночь) |
 | | `VG_DUTY_RING_SEC`, `VG_DUTY_MAX_WAIT_SEC`, `VG_DUTY_CONFIRM_SEC`, `VG_DUTY_PRESS_SEC`, `VG_DUTY_RECORD_SEC` | 25, 60, 7, 10, 8 — звонок одному дежурному / гудки клиенту всего / ждём «1» дежурного / ждём вторую «1» клиента / запись слов клиента (0 — без записи) |
 | | `VG_DUTY_ATTEMPTS_HOUR`, `VG_DUTY_CONNECT_12H`, `VG_DUTY_CALLS_12H`, `VG_DUTY_BUSY_MIN` | 2, 1, 6, 10 — лимиты номера и дежурного |
@@ -645,6 +648,7 @@ Firestore не нужны (`--no-tts --no-lookup --card`). Журналы — в
 | `--fallback 906\|URI\|none` | `VG_FALLBACK` | 906 (в `--local` = `--manager`); `none` (или `off`, `-`) — без запасной, сразу голосовая почта (только `VG_NO_ANSWER_MODE=fallback`) |
 | | `VG_FALLBACK_MODE` | `consult` — запасной звоним сами, карточка, вопрос, REFER/Replaces; `blind` — старый слепой REFER (только для опытов) |
 | `--allow +380…,…` | `VG_ALLOWED_CALLERS` | пусто — все внешние звонки (кроме менеджеров) получают «занято» (486) и идут дальше по сценарию Binotel; свой тестовый номер задавайте при запуске (плюс внутренние: 3-значный номер без `X-BINOTEL-GCID`) |
+| | `VG_ALLOW_ALL` | пусто/0 — только список выше; `1` (или `*` в `VG_ALLOWED_CALLERS`) — принимать **все** внешние звонки из сценария Binotel (решение владельца 2026-12-02); номера не из списка в журнале по-прежнему маскируются, пробный синтез клиентских фраз (`VG_CLIENT_SYNTH=trial`) работает и для них |
 | | `VG_ALLOWED_INTERNAL` | пусто = все внутренние; `907,906` — только эти линии |
 | | `VG_SIP_TRUST` | пусто: INVITE принимаются только с IP сервера Binotel (DNS + откуда пришёл 200 на REGISTER); список IP через запятую — добавить ещё адреса |
 | | `VG_SIP_PORT`, `VG_RTP_PORT`, `VG_RTP_PORT_RANGE` | пусто — SIP на случайном порту, RTP от 4000 (как раньше); на VPS 5070, 30000, 100 — RTP занимает 30000–30101, под эти порты правила ufw. Неверное значение — шлюз не стартует (код 2) |
@@ -845,9 +849,10 @@ RTP-портах (идёт звонок) скрипт не перезапуск�
 перезапуск. У VPS публичный адрес прямо на интерфейсе (без NAT), Contact и SDP шлюз пишет с ним.
 
 **Доступ к Google.** Сервисный аккаунт `voice-gateway-vps@droidmaps-runferry.iam.gserviceaccount.com`:
-`roles/datastore.viewer` на проект (чтение Firestore для карточки и ИИ) и `roles/secretmanager.secretAccessor` только
-на секретах `binotel-line-901` и `elevenlabs-api-key`. Писать в Firestore он не может — `VG_AI_SAVE=firestore` на VPS
-потребует отдельной роли. Ключ JSON лежит только на VPS (0600); замена ключа: создать новый ключ этого аккаунта,
+`roles/datastore.user` на проект и `roles/secretmanager.secretAccessor` только на секретах `binotel-line-901` и
+`elevenlabs-api-key`. До 2026-12-02 был `roles/datastore.viewer` (только чтение); запись нужна для `VG_AI_SAVE=firestore`
+(`serviceRequests/{id}/calls/ai-<gcid>`, `callEvents/ai-<gcid>`). Роль по коллекциям не сужается — ключ даёт чтение и
+запись во весь Firestore проекта, это осознанное расширение. Ключ JSON лежит только на VPS (0600); замена ключа: создать новый ключ этого аккаунта,
 положить на место `gcp-sa.json`, `systemctl restart runferry-voice-gateway`, проверить регистрацию, удалить старый ключ
 в IAM.
 

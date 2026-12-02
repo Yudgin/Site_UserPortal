@@ -166,8 +166,12 @@ export function isAllowed(number, allowedCallers = [], { gcid = null, allowedInt
   const p = strictPhone(n)
   return !!p && (allowedCallers || []).map((x) => strictPhone(x)).includes(p)
 }
-export const callerAllowed = (incoming, config) =>
+// Тестовий номер (VG_ALLOWED_CALLERS) або дозволена внутрішня лінія — лише їх номер показуємо повністю
+export const callerListed = (incoming, config) =>
   isAllowed(incoming?.number, config.allowedCallers, { gcid: incoming?.gcid ?? null, allowedInternal: config.allowedInternal || [] })
+// allowAll (VG_ALLOW_ALL) — будь-який зовнішній дзвінок; номер у журналі все одно маскуємо (не тестовий — callerListed)
+export const callerAllowed = (incoming, config) =>
+  (config.allowAll === true && !isInternal(String(incoming?.number ?? '').trim(), incoming?.gcid ?? null)) || callerListed(incoming, config)
 
 // Список менеджерів конфігурації; немає — лише лінія менеджера з managerUri
 const managersOf = (config) => config.managers || resolveManagers(config.managersSpec, config.managerUri)
@@ -290,10 +294,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // клієнт (інакше шлюз набрав би менеджера йому ж самому)
   const externalDenied = !!mc?.external && !externalCallbackOn(config)
   const pinRequired = !!mc?.external && !externalDenied && validPin(config.managerPin) // nopin — без PIN
-  const testCaller = callback ? !externalDenied : callerAllowed(incoming, config) // менеджери — завжди (зовнішні — з PIN)
+  // тестовий номер / внутрішня лінія — повний номер у журналі й статусі; VG_ALLOW_ALL і VG_ANSWER_SCOPE беруть решту маскою
+  const testCaller = callback ? !externalDenied : callerListed(incoming, config) // менеджери — завжди (зовнішні — з PIN)
   // VG_ANSWER_SCOPE (записка after-hours-menu-2026-12-02): night — у неробочий час шлюз бере всіх клієнтів, all — завжди.
   // Номер такого клієнта в статус і журнал — усе одно маскою (повністю — лише тестові номери)
-  const scopeOpen = !callback && !isInternal(number, gcid) && (config.answerScope === 'all' ||
+  const scopeOpen = !callback && !isInternal(number, gcid) && (config.allowAll === true || config.answerScope === 'all' ||
     (config.answerScope === 'night' && !!config.workHours?.length && !inHours(config.workHours, new Date(clock.now()), config.timeZone || 'Europe/Kyiv')))
   const allowed = testCaller || scopeOpen
   const phone = internal ? null : strictPhone(number)

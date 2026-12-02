@@ -890,3 +890,18 @@ test('85 без запису: VG_DUTY_RECORD_SEC=0 — свій варіант �
     assert.equal(h.sent('dial').length, 1)
   }
 })
+
+test('VG_ALLOW_ALL: шлюз бере всіх, але номер не тестового клієнта в журналі — маскою; VG_AFTER_HOURS_MENU=test — меню йому не грає', async () => {
+  const stranger = { ...INCOMING, number: '0670000009', from: 'sip:0670000009@45.91.130.64' }
+  const h = harness({ config: { allowAll: true, afterHoursMenu: 'test' } })
+  await answered(h, stranger)
+  assert.equal(h.sent('answer').length, 1, 'прийнято')
+  assert.equal(h.plays().filter((c) => c.tag === 'night').length, 0, 'не тестовий — без нічного меню')
+  await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+  const e = h.journal[0]
+  assert.ok(!String(e.number).includes('0670000009') && !JSON.stringify(e).includes('670000009'), 'повного номера в журналі немає')
+  assert.ok(!h.logs.join('\n').includes('670000009'), 'і в рядках стану')
+  const t = harness({ config: { allowAll: true, afterHoursMenu: 'test' } })
+  await answered(t)
+  assert.equal(t.plays().at(-1).file, '/p/79.wav', 'тестовий номер — меню')
+})
