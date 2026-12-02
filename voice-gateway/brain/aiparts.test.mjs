@@ -607,6 +607,8 @@ test('база знань (етап 0, заряджання): агент з до
   assert.match(KB_CHARGING_RULES, /Ніколи не кажи, що не розумієш російської/)
   assert.match(KB_CHARGING_RULES, /Помилка на екрані — ще не небезпека/)
   assert.match(KB_CHARGING_RULES, /не підганяй під те, що показує екран/)
+  assert.match(KB_CHARGING_RULES, /шість проводів — п’ять груп, 5S/)
+  assert.match(KB_CHARGING_RULES, /Профіль LiPo BALANCE \(4,20 В на групу\) радь лише тоді/)
   assert.doesNotMatch(KB_CHARGING_RULES, /ІІ/)
   // нічна підказка теж отримує правила; інші теми — ні
   const n = buildInstructions({ kind: 'after_hours', v2: true, afterHours: true, transferAllowed: false, greeting: 'brand', kb: ['charging'] })

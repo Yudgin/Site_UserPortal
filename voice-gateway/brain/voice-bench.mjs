@@ -69,7 +69,7 @@ async function main() {
       }
       const silence = Buffer.alloc(CHUNK)
       let phase = 'greeting'; let lastAudio = 0; let speakEnd = 0; let spanFirst = 0; let spanBytes = 0
-      let turn = -1; let answered = false
+      let turn = -1; let answered = false; let toolWait = 0
       const cur = () => res.turns[turn]
       const send = (b) => ws.readyState === 1 && ws.send(JSON.stringify({ user_audio_chunk: b.toString('base64') }))
       const bg = setInterval(() => { if (phase !== 'speaking') send(silence) }, 100)
@@ -85,7 +85,7 @@ async function main() {
         try { m = JSON.parse(ev.data) } catch { return }
         if (m.type === 'conversation_initiation_metadata') res.conv = m.conversation_initiation_metadata_event?.conversation_id
         else if (m.type === 'audio') {
-          lastAudio = Date.now()
+          lastAudio = Date.now(); toolWait = 0
           if (!spanFirst) spanFirst = Date.now()
           spanBytes += Math.floor((m.audio_event?.audio_base_64 || '').length * 3 / 4)
           if (phase === 'waiting') { cur().ttfa = +((Date.now() - speakEnd) / 1000).toFixed(2); if (res.ttfa == null) res.ttfa = cur().ttfa; phase = 'reply' }
@@ -98,6 +98,7 @@ async function main() {
           res.tools.push(c.tool_name)
           if (cur()) cur().tools.push(c.tool_name)
           if (c.expects_response === false) return
+          toolWait = Date.now() // після результату інструмента модель ще говоритиме — не закривати розмову раніше
           const out = c.tool_name === 'get_request_status' ? requestStatusFor(null, { lookupState: 'none', v2: true })
             : c.tool_name === 'save_question_for_manager' ? { ok: true, callback: true, note: 'Питання записано, передзвін поставлено.' }
               : { ok: true }
@@ -110,8 +111,9 @@ async function main() {
       watch = setInterval(async () => {
         const now = Date.now()
         // Відповідь скінчилась: звук дограно в реальному часі й далі тиша — 2,5 с після agent_response, без нього 5 с
-        // (друга частина відповіді після інструмента, виклик «після фрази»); 30 с без звуку — кінець у будь-якому разі
-        const replyOver = phase === 'reply' && ((played(now) && now - Math.max(lastAudio, playEnd()) > (answered ? 2500 : 5000)) || now - lastAudio > 30000)
+        // (друга частина відповіді після інструмента, виклик «після фрази»), після інформаційного інструмента без нового
+        // звуку — 12 с; 30 с без звуку — кінець у будь-якому разі
+        const replyOver = phase === 'reply' && ((played(now) && now - Math.max(lastAudio, playEnd()) > (answered ? 2500 : 5000) && (!toolWait || now - toolWait > 12000)) || now - lastAudio > 30000)
         if ((phase === 'greeting' && played(now)) || (replyOver && turn + 1 < pcms.length)) {
           turn += 1; answered = false
           res.turns.push({ heard: [], agent: [], tools: [], ttfa: null })
