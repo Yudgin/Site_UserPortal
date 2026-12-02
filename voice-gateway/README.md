@@ -581,6 +581,7 @@ Firestore не нужны (`--no-tts --no-lookup --card`). Журналы — в
 | `--fallback 906\|URI\|none` | `VG_FALLBACK` | 906 (в `--local` = `--manager`); `none` (или `off`, `-`) — без запасной, сразу голосовая почта (только `VG_NO_ANSWER_MODE=fallback`) |
 | | `VG_FALLBACK_MODE` | `consult` — запасной звоним сами, карточка, вопрос, REFER/Replaces; `blind` — старый слепой REFER (только для опытов) |
 | `--allow +380…,…` | `VG_ALLOWED_CALLERS` | пусто — все внешние звонки (кроме менеджеров) получают «занято» (486) и идут дальше по сценарию Binotel; свой тестовый номер задавайте при запуске (плюс внутренние: 3-значный номер без `X-BINOTEL-GCID`) |
+| | `VG_ALLOW_ALL` | пусто/0 — только список выше; `1` (или `*` в `VG_ALLOWED_CALLERS`) — принимать **все** внешние звонки из сценария Binotel (решение владельца 2026-12-02); номера не из списка в журнале по-прежнему маскируются, пробный синтез клиентских фраз (`VG_CLIENT_SYNTH=trial`) работает и для них |
 | | `VG_ALLOWED_INTERNAL` | пусто = все внутренние; `907,906` — только эти линии |
 | | `VG_SIP_TRUST` | пусто: INVITE принимаются только с IP сервера Binotel (DNS + откуда пришёл 200 на REGISTER); список IP через запятую — добавить ещё адреса |
 | | `VG_SIP_PORT`, `VG_RTP_PORT`, `VG_RTP_PORT_RANGE` | пусто — SIP на случайном порту, RTP от 4000 (как раньше); на VPS 5070, 30000, 100 — RTP занимает 30000–30101, под эти порты правила ufw. Неверное значение — шлюз не стартует (код 2) |
@@ -781,9 +782,10 @@ RTP-портах (идёт звонок) скрипт не перезапуск�
 перезапуск. У VPS публичный адрес прямо на интерфейсе (без NAT), Contact и SDP шлюз пишет с ним.
 
 **Доступ к Google.** Сервисный аккаунт `voice-gateway-vps@droidmaps-runferry.iam.gserviceaccount.com`:
-`roles/datastore.viewer` на проект (чтение Firestore для карточки и ИИ) и `roles/secretmanager.secretAccessor` только
-на секретах `binotel-line-901` и `elevenlabs-api-key`. Писать в Firestore он не может — `VG_AI_SAVE=firestore` на VPS
-потребует отдельной роли. Ключ JSON лежит только на VPS (0600); замена ключа: создать новый ключ этого аккаунта,
+`roles/datastore.user` на проект и `roles/secretmanager.secretAccessor` только на секретах `binotel-line-901` и
+`elevenlabs-api-key`. До 2026-12-02 был `roles/datastore.viewer` (только чтение); запись нужна для `VG_AI_SAVE=firestore`
+(`serviceRequests/{id}/calls/ai-<gcid>`, `callEvents/ai-<gcid>`). Роль по коллекциям не сужается — ключ даёт чтение и
+запись во весь Firestore проекта, это осознанное расширение. Ключ JSON лежит только на VPS (0600); замена ключа: создать новый ключ этого аккаунта,
 положить на место `gcp-sa.json`, `systemctl restart runferry-voice-gateway`, проверить регистрацию, удалить старый ключ
 в IAM.
 

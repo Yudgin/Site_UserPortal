@@ -433,7 +433,7 @@ async function main() {
   let promptsBusy = false
   // Клієнтські фрази 80–83 шлюз синтезує лише як ПРОБНІ (VG_CLIENT_SYNTH=trial) і лише для тестових номерів
   // (VG_ALLOWED_CALLERS непорожній) — правило власника «аудіо лише після погодження текстів»
-  const clientTrial = config.clientSynth === 'trial' && config.allowedCallers.length > 0
+  const clientTrial = config.clientSynth === 'trial' && (config.allowedCallers.length > 0 || config.allowAll === true)
   if (config.clientSynth === 'trial' && !clientTrial) warn('VG_CLIENT_SYNTH=trial без VG_ALLOWED_CALLERS — клиентские фразы 80–83 не синтезирую (проба — только на тестовых номерах)')
   // «‖» у текстах черновика — пауза диктора; синтез отримує звичайні речення
   const promptText = (k) => {
@@ -710,8 +710,8 @@ async function main() {
   const greetLine = greetingLine(config)
   if (greetLine) status(greetLine)
   const internal = config.allowedInternal.length ? `внутренние ${config.allowedInternal.join(', ')}` : 'внутренние'
-  if (!config.allowedCallers.length) status('ВНИМАНИЕ: список разрешённых звонящих пуст — все внешние звонки получат «занято» и пойдут дальше по сценарию Binotel. Задайте VG_ALLOWED_CALLERS или --allow.')
-  status(`разрешены: ${config.allowedCallers.join(', ') || 'никто'} + ${internal} + менеджеры; синтез ${config.ttsEnabled ? 'вкл' : 'выкл'}; поиск ${config.lookupEnabled ? 'вкл' : 'выкл'}${config.genericCardFile ? '; общая карточка есть' : ''}${config.trace ? '; трасса вкл' : ''}`)
+  if (!config.allowedCallers.length && !config.allowAll) status('ВНИМАНИЕ: список разрешённых звонящих пуст — все внешние звонки получат «занято» и пойдут дальше по сценарию Binotel. Задайте VG_ALLOWED_CALLERS или --allow.')
+  status(`разрешены: ${config.allowAll ? `ВСЕ внешние (VG_ALLOW_ALL)${config.allowedCallers.length ? `, тестовые ${config.allowedCallers.join(', ')}` : ''}` : config.allowedCallers.join(', ') || 'никто'} + ${internal} + менеджеры; синтез ${config.ttsEnabled ? 'вкл' : 'выкл'}; поиск ${config.lookupEnabled ? 'вкл' : 'выкл'}${config.genericCardFile ? '; общая карточка есть' : ''}${config.trace ? '; трасса вкл' : ''}`)
 
   // ---------- рушій: запуск і перезапуск після падіння ----------
   // Упав сам (не Ctrl+C) — журналимо незавершені дзвінки як aborted і за RESTART_MS піднімаємо новий рушій із
