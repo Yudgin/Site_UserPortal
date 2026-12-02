@@ -2337,7 +2337,7 @@ test('C3: нічний черговий за прапорцем — safety, ка
   await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
   await h.ev({ ev: 'state', call: 2, state: 'CONFIRMED', code: 200 })
   await h.ev({ ev: 'media', call: 2, active: true })
-  assert.match(h.ttsTexts.at(-1), /^Термінове звернення в неробочий час/)
+  assert.match(h.ttsTexts.at(-1), /^Невідкладне звернення в неробочий час/)
   assert.equal(h.sent('xfer_replaces').length, 0, 'без «1» не переводимо')
   await h.ev({ ev: 'dtmf', call: 2, digit: '2' })
   const again = h.ai.sessions[1]

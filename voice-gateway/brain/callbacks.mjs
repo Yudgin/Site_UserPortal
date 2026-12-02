@@ -196,7 +196,11 @@ export function makeCallbackStore({ dataDir = null, callbackTtlHours = 24, lastC
   const byNewest = (a, b) => Number(b.ts) - Number(a.ts)
   // Черга передзвонів: ще не пробувані — найсвіжіші першими (рішення власника); ті, кому вже дзвонили і хто не взяв, —
   // у кінець, найдавніше пробуваний першим. Так недосяжний клієнт не закриває чергу для решти.
+  // Невідкладні (друга «1» або «так» уночі, записка after-hours-menu-2026-12-02, 9.6) — завжди першими.
   const queueOrder = (a, b) => {
+    const ua = !!a.afterHoursUrgent
+    const ub = !!b.afterHoursUrgent
+    if (ua !== ub) return ua ? -1 : 1
     const ta = Number(a.attempts) > 0
     const tb = Number(b.attempts) > 0
     if (ta !== tb) return ta ? 1 : -1
@@ -208,14 +212,18 @@ export function makeCallbackStore({ dataDir = null, callbackTtlHours = 24, lastC
     // Новий відкладений передзвін. Той самий клієнт у того самого менеджера — лише один запис, найсвіжіший (і лічильник
     // невдалих спроб — з нуля: клієнт подзвонив знову). until — не прострочувати раніше (обіцянка «у робочий час»); у
     // заміненого запису until пізніший — лишаємо його (обіцянку вже дано).
-    addPending({ managerKey, clientNumber, gcid = null, serviceRequestId = null, card = null, missed = false, note = null, until = null, afterHoursUrgent = false, ownerUid = null, ts = now() }) {
+    // Повторний дзвінок не стирає вже записане (рецензія 2026-12-02): питання, «не дочекався» і найраніша обіцянка
+    // (promisedBy — строк, який клієнтові назвали) переходять у новий запис.
+    addPending({ managerKey, clientNumber, gcid = null, serviceRequestId = null, card = null, missed = false, note = null, until = null, afterHoursUrgent = false, ownerUid = null, promisedBy = null, ts = now() }) {
       const number = strictPhone(clientNumber)
       if (!managerKey || !number) throw new Error('callback: need managerKey and E.164 clientNumber')
       const live = livePending()
       const prev = live.pending.find((x) => x.managerKey === managerKey && x.clientNumber === number)
       const keep = Math.max(Number(until) || 0, Number(prev?.until) || 0)
       const uid = ownerId(ownerUid) || ownerId(prev?.ownerUid)
-      const entry = { id: `${Number(ts).toString(36)}-${crypto.randomBytes(3).toString('hex')}`, managerKey, clientNumber: number, gcid: gcid ?? null, serviceRequestId: serviceRequestId ?? null, card: card ?? null, ts: Number(ts), ...(missed ? { missed: true } : {}), ...(note ? { note } : {}), ...(keep > Number(ts) ? { until: keep } : {}), ...(afterHoursUrgent || prev?.afterHoursUrgent ? { afterHoursUrgent: true } : {}), ...(uid ? { ownerUid: uid } : {}) }
+      const promised = [Number(promisedBy), Number(prev?.promisedBy)].filter((x) => Number.isFinite(x) && x > 0)
+      const keepNote = note || prev?.note || null
+      const entry = { id: `${Number(ts).toString(36)}-${crypto.randomBytes(3).toString('hex')}`, managerKey, clientNumber: number, gcid: gcid ?? null, serviceRequestId: serviceRequestId ?? prev?.serviceRequestId ?? null, card: card ?? prev?.card ?? null, ts: Number(ts), ...(missed || prev?.missed ? { missed: true } : {}), ...(keepNote ? { note: keepNote } : {}), ...(keep > Number(ts) ? { until: keep } : {}), ...(afterHoursUrgent || prev?.afterHoursUrgent ? { afterHoursUrgent: true } : {}), ...(uid ? { ownerUid: uid } : {}), ...(promised.length ? { promisedBy: Math.min(...promised) } : {}) }
       live.pending = live.pending.filter((x) => !(x.managerKey === managerKey && x.clientNumber === number))
       live.pending.push(entry)
       write('pending', live)
@@ -311,11 +319,13 @@ export function makeCallbackStore({ dataDir = null, callbackTtlHours = 24, lastC
     },
     // Кому передзвонює менеджер: перший у черзі відкладених передзвонів групи, інакше останній клієнт, якого їй
     // пропонували. skip(number) → true — цей номер зараз не набирати (уже набирає інший передзвін, ліміт наборів…).
-    pickTarget(keys, { skip = null } = {}) {
+    // urgentOnly — лише невідкладні (у неробочий час шлюз інших не будить), noLast — без «останнього клієнта» (уночі він
+    // розбудив би того, з ким говорили вдень чи тиждень тому).
+    pickTarget(keys, { skip = null, urgentOnly = false, noLast = false } = {}) {
       const ok = (n) => !skip || !skip(n)
-      const p = store.listPending(keys).find((x) => ok(x.clientNumber))
+      const p = store.listPending(keys).find((x) => ok(x.clientNumber) && (!urgentOnly || x.afterHoursUrgent))
       if (p) return { source: 'pending', id: p.id, number: p.clientNumber, gcid: p.gcid ?? null, serviceRequestId: p.serviceRequestId ?? null, ts: p.ts, attempts: Number(p.attempts) || 0, ...(ownerId(p.ownerUid) ? { ownerUid: ownerId(p.ownerUid) } : {}) }
-      const l = store.getLastClient(keys)
+      const l = noLast || urgentOnly ? null : store.getLastClient(keys)
       if (l && ok(l.number)) return { source: 'last', id: null, number: l.number, gcid: l.gcid ?? null, serviceRequestId: l.srId ?? null, ts: l.ts, attempts: 0, ...(ownerId(l.ownerUid) ? { ownerUid: ownerId(l.ownerUid) } : {}) }
       return null
     },

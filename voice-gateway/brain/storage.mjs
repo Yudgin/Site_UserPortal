@@ -109,7 +109,9 @@ export function pruneGatewayData({ dataDir, cacheDir, retentionDays, now = Date.
     pruneOld({ dir: cacheDir, re: /^card-[0-9a-f]{40}\.wav$|\.tmp$/, days: retentionDays.cache, now }) +
     pruneOld({ dir: dataDir, re: /^calls-\d{4}-\d{2}-\d{2}\.jsonl$/, days: retentionDays.journal, now }) +
     pruneVoicemail({ dataDir, days: retentionDays.voicemail, now }) +
-    pruneVoicemail({ dataDir, days: retentionDays.ai ?? retentionDays.voicemail, now, sub: 'ai', re: /\.json$/ })
+    pruneVoicemail({ dataDir, days: retentionDays.ai ?? retentionDays.voicemail, now, sub: 'ai', re: /\.json$/ }) +
+    // записи 8 с для чергового (нічне меню) — окремо від голосової пошти, 30 днів (записка after-hours-menu, розділ 5.3)
+    pruneVoicemail({ dataDir, days: retentionDays.dutyRec ?? 30, now, sub: 'duty-rec' })
   )
 }
 
@@ -127,6 +129,21 @@ const hms = (date, timeZone) => {
 // Шлях завжди абсолютний: рушій відкидає відносний («file must be an absolute path to .wav»).
 export function makeVoicemailPath({ dataDir, gcid = null, number = null, timeZone = 'Europe/Kyiv', now = new Date() }) {
   const root = path.join(path.resolve(dataDir), 'voicemail')
+  const dir = path.join(root, ymd(now, timeZone))
+  ensurePrivateDir(root)
+  ensurePrivateDir(dir)
+  const digits = String(number ?? '').replace(/\D/g, '')
+  const g = String(gcid ?? '').replace(/[^0-9A-Za-z_-]/g, '').slice(0, 40)
+  const base = `${g || hms(now, timeZone)}-${digits ? digits.slice(-4) : 'anon'}`
+  let file = path.join(dir, `${base}.wav`)
+  for (let i = 2; fs.existsSync(file); i++) file = path.join(dir, `${base}-${i}.wav`)
+  return file
+}
+
+// Запис слів клієнта для чергового (до 8 с після сигналу, нічне меню): <dataDir>/duty-rec/<YYYY-MM-DD>/<gcid або ГГХХСС>-
+// <останні 4 цифри>.wav — як голосова пошта, але окрема тека й свій строк (VG_DUTY_REC_DAYS, типово 30 днів)
+export function makeDutyRecordPath({ dataDir, gcid = null, number = null, timeZone = 'Europe/Kyiv', now = new Date() }) {
+  const root = path.join(path.resolve(dataDir), 'duty-rec')
   const dir = path.join(root, ymd(now, timeZone))
   ensurePrivateDir(root)
   ensurePrivateDir(dir)

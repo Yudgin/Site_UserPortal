@@ -51,6 +51,14 @@
 #       з'єднується з менеджером (менеджер на :5060, як у s10) → connected_join
 #   s22 дві невдалі спроби до ведучого → пауза по співробітнику → третій дзвінок одразу AI-DS-UNAVAILABLE без набору
 #   s23 pending: 80 → AI-DS-UNAVAILABLE, ведучому не дзвонимо і пропуск не рахуємо
+#   s24 нічне меню (VG_AFTER_HOURS_MENU=1, VG_GREETING=brand, черговий цілодобово за VG_DUTY): 79 → 84а → меню 84 →
+#       клієнт «1» (RFC 2833) → 18а → 18б → «1» (SIP INFO) → 85 → сигнал → запис слів клієнта й одночасно набір
+#       чергового → картка → «1» → REFER/Replaces → connected; перезвін знято, duty-limits.json і запис у data/duty-rec/
+#   s25 нічне меню, клієнт нічого не натиснув → ШІ після меню з нічною першою фразою; перезвін записано одразу
+#   s26 нічне меню, черговий не бере → 86 + 86б → ШІ «…я все докладно запишу»; перезвін невідкладний
+#   s27 нічне меню без ШІ (агента немає): меню грає; без натискання → 83 «Вам обов’язково передзвонять» і відбій
+#   s28 уночі менеджер передзвонює через 901 (PIN): набирає лише невідкладного (не «останнього клієнта» і не звичайного)
+#       і вітає його записом 89 → REFER → connected_callback; звичайний передзвін лишається
 #
 # Запуск: voice-gateway/e2e-local.sh        Журнали — voice-gateway/.e2e/<сценарій>/ (у git не потрапляють).
 # Лише деякі сценарії: ONLY="s11 s12" voice-gateway/e2e-local.sh
@@ -371,6 +379,7 @@ const dialB = (uri) => evs.filter((x) => x.ev === 'dialing' && cmds.some((c) => 
 const engLines = read(find(logs, /^engine-.*\.log$/)).split('\n').filter((l) => l.includes('[engine]'))
 const traceText = read(find(logs, /^brain-.*\.log$/))
 const nat = `0${ALLOWED.slice(4)}`
+const DENIED_E164 = `+380${String(DENIED).replace(/^0/, '')}`
 // Повтори набору: усі спроби з кодом code, між ними ~interval, остання почалась у межах вікна від першої
 function retriesOk(desc, list, code, intervalMs, windowMs) {
   const gaps = list.slice(1).map((d, i) => d.at - list[i].at)
@@ -897,6 +906,80 @@ switch (scn) {
     ok(readJson(CB_FILE)?.pending?.length === 1, 'перезвон ведущему сохранён')
     break
   }
+  case 's24': {
+    ok(e.outcome === 'connected' && e.route?.branch === 'after_hours' && e.route?.why === 'menu', 'ночь, своё меню → дежурный → connected', JSON.stringify([e.outcome, e.reason, e.route]))
+    ok(e.night?.menu?.ok === true && e.night.warnPlayed === true && e.night.agreed === 'dtmf' && e.night.duty?.length === 1 && !JSON.stringify(e.night).includes(MGR_E164.slice(4)), 'меню разрешено, предупреждение прозвучало, согласие кнопкой, дежурный в журнале — маской', JSON.stringify(e.night))
+    ok(e.afterHoursUrgent === true && e.confirm?.manager?.digit === '1' && e.confirm.manager.plays === 1, 'обращение невідкладне; дежурный нажал «1» с первого раза', JSON.stringify(e.confirm))
+    order('команды', [
+      ['answer', (c) => c.cmd === 'answer' && c.call === A],
+      ['79', (c) => c.cmd === 'play' && c.call === A && c.tag === 'night' && /79-brand-greeting\.wav$/.test(c.file)],
+      ['84а', (c) => c.cmd === 'play' && c.call === A && c.tag === 'night' && /84a-after-hours\.wav$/.test(c.file)],
+      ['меню 84', (c) => c.cmd === 'play' && c.call === A && c.tag === 'night' && /84-duty-menu\.wav$/.test(c.file)],
+      ['18а', (c) => c.cmd === 'play' && c.call === A && c.tag === 'dutyWarn'],
+      ['18б', (c) => c.cmd === 'play' && c.call === A && c.tag === 'dutyConfirm'],
+      ['85', (c) => c.cmd === 'play' && c.call === A && c.tag === 'dutyConn'],
+      ['сигнал', (c) => c.cmd === 'play' && c.call === A && c.tag === 'dutyBeep'],
+      ['набор дежурного', (c) => c.cmd === 'dial' && c.uri === mU(MGR_URI)],
+      ['запись слов клиента', (c) => c.cmd === 'record' && c.call === A && c.file.includes(`${path.sep}duty-rec${path.sep}`)],
+      ['карточка дежурному', (c) => c.cmd === 'play' && c.call === B && c.tag === 'card'],
+      ['«1 / 2» дежурному', (c) => c.cmd === 'play' && c.call === B && c.tag === 'confirm'],
+      ['REFER', (c) => c.cmd === 'xfer_replaces' && c.call === A && c.dest === B],
+    ])
+    const digitsA = evs.filter((x) => x.ev === 'dtmf' && x.call === A)
+    ok(digitsA.some((x) => x.method === 'rfc2833') && digitsA.some((x) => x.method === 'info'), 'цифры клиента дошли обоими способами: RFC 2833 и SIP INFO', JSON.stringify(digitsA.map((x) => x.method)))
+    ok(!cmds.some((c) => c.cmd === 'audio_start'), 'ИИ не подключался')
+    const recFile = cmds.find((c) => c.cmd === 'record')?.file
+    ok(!!recFile && mode(recFile) === 0o600 && activeSec(recFile) >= 1, `запись слов клиента сохранена (0600, ${activeSec(recFile).toFixed(1)} с звука)`, recFile)
+    const lim = readJson(path.join(dir, 'data', 'duty-limits.json'))
+    ok(mode(path.join(dir, 'data', 'duty-limits.json')) === 0o600 && lim?.numbers?.[ALLOWED]?.attempts?.length === 1 && lim.numbers[ALLOWED].connections?.length === 1 && lim?.duty?.[MGR_E164]?.busyUntil > Date.now(), 'duty-limits.json (0600): попытка и соединение номера, дежурный «занят»', JSON.stringify(lim))
+    ok(noPending(), 'клиента соединили — перезвон снят')
+    break
+  }
+  case 's25': {
+    const fm = aiRec?.inits?.[0]?.conversation_config_override?.agent?.first_message || ''
+    ok(e.outcome === 'ai_answered' && e.ai?.kind === 'after_hours' && e.night?.menu?.played === true && e.night.agreed == null, 'меню доиграло, никто не нажал → ИИ', JSON.stringify([e.outcome, e.ai?.kind, e.night]))
+    ok(fm === 'Розкажіть, будь ласка, з яким питанням ви телефонуєте.', 'первая фраза ИИ — ночная (AI-NIGHT-FIRST), без приветствия', fm)
+    const nightDone = trace.map((x, i) => (x.d === '<<' && x.o.ev === 'play_done' && x.o.call === A && x.o.tag === 'night' ? i : -1)).filter((i) => i >= 0)
+    const aiAt = trace.findIndex((x) => x.d === '>>' && x.o.cmd === 'audio_start')
+    ok(nightDone.length === 3 && aiAt > nightDone[2], 'ИИ подключился только после конца меню (79, 84а, 84 доиграли)', `${nightDone} / ${aiAt}`)
+    const cb = readJson(CB_FILE)?.pending || []
+    ok(cb.length === 1 && cb[0].clientNumber === ALLOWED && cb[0].promisedBy > Date.now() && !cb[0].afterHoursUrgent, 'перезвон записан сразу, с обещанным сроком, не невідкладний', JSON.stringify(cb))
+    ok(!cmds.some((c) => c.cmd === 'dial'), 'дежурному не звонили')
+    break
+  }
+  case 's26': {
+    const fm = aiRec?.inits?.[0]?.conversation_config_override?.agent?.first_message || ''
+    ok(e.night?.agreed === 'dtmf' && /^manager_(timeout|duty_cap)/.test(String(e.night?.failed)) && e.ai?.kind === 'after_hours', 'дежурный не ответил → ИИ', JSON.stringify([e.night, e.ai?.kind]))
+    order('команды', [
+      ['набор дежурного', (c) => c.cmd === 'dial' && c.uri === mU(MGR_URI)],
+      ['86', (c) => c.cmd === 'play' && c.call === A && c.tag === 'nightNote' && /86-duty-failed\.wav$/.test(c.file)],
+      ['86б', (c) => c.cmd === 'play' && c.call === A && c.tag === 'nightNote' && /86b-marked-urgent\.wav$/.test(c.file)],
+      ['ИИ', (c) => c.cmd === 'audio_start' && c.call === A],
+    ])
+    ok(fm === 'Розкажіть, будь ласка, у чому ваше питання, — я все докладно запишу.', 'первая фраза ИИ — AI-AFTER-DUTY', fm)
+    const cb = readJson(CB_FILE)?.pending || []
+    ok(cb.length === 1 && cb[0].afterHoursUrgent === true, 'перезвон отмечен невідкладним', JSON.stringify(cb))
+    break
+  }
+  case 's27': {
+    ok(e.outcome === 'ai_failed_callback' && e.night?.aiDown === 'no_ai' && e.night?.menu?.played === true, 'ИИ нет: меню доиграло → 83 → отбой', JSON.stringify([e.outcome, e.night]))
+    order('команды', [
+      ['меню 84', (c) => c.cmd === 'play' && c.call === A && c.tag === 'night' && /84-duty-menu\.wav$/.test(c.file)],
+      ['83', (c) => c.cmd === 'play' && c.call === A && c.tag === 'nightCallback' && /83-ai-down\.wav$/.test(c.file)],
+      ['hangup', (c) => c.cmd === 'hangup' && c.call === A],
+    ])
+    ok(toneSec(path.join(dir, 'client-rec.wav'), 1850) >= 0.6, 'клиент услышал 83 целиком')
+    ok(readJson(CB_FILE)?.pending?.length === 1, 'перезвон сохранён')
+    break
+  }
+  case 's28': {
+    ok(e.kind === 'callback' && e.outcome === 'connected_callback' && e.nightCallback === true && e.callback?.source === 'pending' && e.callback.removed === true, 'ночью менеджер перезвонил невідкладному клиенту: connected_callback', JSON.stringify([e.outcome, e.callback]))
+    ok(cmds.filter((c) => c.cmd === 'dial').length === 1 && cmds.find((c) => c.cmd === 'dial')?.uri === mU(`sip:${nat}@127.0.0.1:${CL}`), 'набран только невідкладний клиент (не «последний» и не обычный)', JSON.stringify(cmds.filter((c) => c.cmd === 'dial')))
+    ok(cmds.some((c) => c.cmd === 'play' && c.call === B && /89-callback-greeting\.wav$/.test(c.file)), 'клиент услышал 89 «Вам передзвонює компанія Runferry»')
+    const cb = readJson(CB_FILE)?.pending || []
+    ok(cb.length === 1 && cb[0].clientNumber === DENIED_E164 && !cb[0].afterHoursUrgent, 'обычный перезвон остался в очереди до утра', JSON.stringify(cb))
+    break
+  }
   case 's19':
   case 's20':
   case 's21': {
@@ -1019,6 +1102,17 @@ const fs = await import("node:fs")
 for (const [n, freq, ms] of [["confirm", 600, 1200], ["busy", 700, 1500], ["cb-connecting", 800, 1000], ["cb-none", 900, 1200], ["cb-greeting", 1100, 1000], ["cb-no-answer", 1300, 1000], ["pin", 500, 800],
   ["intro", 1500, 900], ["ds-talked", 1600, 8000], ["ds-short", 1600, 900], ["ds-failed", 1800, 900], ["ds-no-ai", 2000, 900], ["join-client", 1700, 900], ["ai-down", 1900, 900], ["mgr-join", 2100, 900], ["mgr-join-busy", 2300, 900], ["mgr-join-gone", 2500, 900]]) fs.writeFileSync(`${dir}/${n}.wav`, toneWav({ freq, ms }))
 ' "$HERE/brain/tts.mjs" "$PROMPT_DIR" || { say "не удалось создать фразы в $PROMPT_DIR"; exit 2; }
+# Нічне меню (s24–s28): записані фрази 79–89 — тони у теці з тими самими іменами файлів, що в runferry-briefs (VG_PROMPTS_DIR)
+NIGHT_DIR="$WORK/night-prompts"
+mkdir -p "$NIGHT_DIR"
+"$NODE" --input-type=module -e '
+const [mod, dir] = process.argv.slice(1)
+const { toneWav } = await import("file://" + mod)
+const fs = await import("node:fs")
+for (const [n, freq, ms] of [["79-brand-greeting", 1000, 700], ["84a-after-hours", 1050, 900], ["84-duty-menu", 1150, 3000], ["84-duty-menu-short", 1150, 1500],
+  ["18a-duty-warn", 1250, 1200], ["18b-duty-confirm", 1350, 600], ["85-duty-connecting", 1450, 900], ["86-duty-failed", 1550, 700], ["86b-marked-urgent", 1650, 700],
+  ["87-duty-unavailable", 1750, 700], ["83-ai-down", 1850, 900], ["83b-ai-down-nocb", 1950, 700], ["89-callback-greeting", 2050, 1000], ["cb-none-night", 2150, 900]]) fs.writeFileSync(`${dir}/${n}.wav`, toneWav({ freq, ms }))
+' "$HERE/brain/tts.mjs" "$NIGHT_DIR" || { say "не удалось создать ночные фразы в $NIGHT_DIR"; exit 2; }
 # «Голос» клієнта для ШІ (300 Гц): speech — увесь час уривками по 0,5 с; barge — 2 с тиші, 1,2 с голосу, тиша
 "$NODE" --input-type=module -e '
 const [mod, dir] = process.argv.slice(1)
@@ -1537,6 +1631,124 @@ if want && start_fake_ai && start_gateway "${DS_ENV[@]}" VG_DS_TEST="$ALLOWED_E1
   else abort_scenario "за 20 с pending_call не завершился через ИИ"; fi
 elif want; then abort_scenario "участники не запустились"; fi
 stop_fake_ai
+
+# ---------- s24–s28: нічне меню «натисніть один» (записка runferry-briefs/telephony/after-hours-menu-2026-12-02.md) ----------
+
+# Неробочий час завжди (робочий графік — 1 хв у неділю), черговий цілодобово — менеджер-pjsua (його номер у групі менеджерів)
+NIGHT_ENV=(VG_ANSWER_MODE=ai VG_GREETING=brand VG_AFTER_HOURS_MENU=1 VG_PROMPTS_DIR="$NIGHT_DIR" VG_WORK_HOURS='sun 00:00-00:01'
+  VG_DUTY="mon-sun 00:00-24:00=$MANAGER_NUM" VG_DUTY_RING_SEC=5 VG_DUTY_MAX_WAIT_SEC=12 VG_DUTY_RECORD_SEC=3 VG_DUTY_PRESS_SEC=5
+  VG_DUTY_CONFIRM_SEC=4 VG_HOLD_TONE=ringback VG_MGR_JOIN_GONE_WAV="$PROMPT_DIR/mgr-join-gone.wav" VG_CB_NONE_NIGHT_WAV="$NIGHT_DIR/cb-none-night.wav")
+write_night_ai() {
+  cat > "$SDIR/ai-script.json" <<'JSON'
+{"firstSec": 1.0, "auto": true, "vad": false, "steps": [
+  {"afterMs": 400, "say": 0.6, "text": "До побачення!", "tool": {"name": "end_call", "params": {"reason": "done"}}}
+]}
+JSON
+}
+
+scenario s24 "ночь: 79 → 84а → меню → «1» (RFC 2833) → 18а → 18б → «1» (SIP INFO) → 85 → сигнал → запись и звонок дежурному → карточка → «1» → REFER"
+write_night_ai
+if want && start_fake_ai && start_gateway "${NIGHT_ENV[@]}" VG_AI_EL_URL="$AI_URL" && start_peer mgr "$MGR_PORT" 4200 "$MANAGER_URI" 200 \
+  && start_peer client "$CLIENT_PORT" 4100 "sip:$ALLOWED_NUM@127.0.0.1:$CLIENT_PORT" "" "$WORK/client-speech.wav"; then
+  peer_cmd client m "$GW_URI"
+  if wait_until 15 trace_has '84-duty-menu\.wav'; then
+    sleep 0.8
+    peer_cmd client '#' 1
+    if wait_until 10 trace_has '"tag":"dutyConfirm"'; then
+      sleep 0.3
+      peer_cmd client '*' 1 # SIP INFO
+      if wait_until 25 trace_has '"tag":"confirm"'; then
+        sleep 0.3
+        peer_cmd mgr '#' 1
+        if wait_until 20 journal_ge 1; then
+          sleep 2
+          peer_cmd client ha
+          sleep 0.7
+          stop_peers
+          stop_gateway
+          stop_fake_ai
+          check
+        else abort_scenario "за 20 с после «1» дежурного нет строки журнала"; fi
+      else abort_scenario "за 25 с дежурный не услышал вопрос «1 / 2»"; fi
+    else abort_scenario "за 10 с после первой «1» нет 18б"; fi
+  else abort_scenario "за 15 с не заиграло меню 84"; fi
+elif want; then abort_scenario "участники не запустились"; fi
+stop_fake_ai
+
+scenario s25 "ночь: меню, никто не нажал → ИИ с ночной первой фразой; перезвон записан сразу"
+write_night_ai
+if want && start_fake_ai && start_gateway "${NIGHT_ENV[@]}" VG_AI_EL_URL="$AI_URL" && start_peer mgr "$MGR_PORT" 4200 "$MANAGER_URI" "" \
+  && start_peer client "$CLIENT_PORT" 4100 "sip:$ALLOWED_NUM@127.0.0.1:$CLIENT_PORT"; then
+  peer_cmd client m "$GW_URI"
+  if wait_until 25 journal_ge 1; then
+    sleep 0.5
+    stop_peers
+    stop_gateway
+    stop_fake_ai
+    check
+  else abort_scenario "за 25 с звонок не закончился через ИИ"; fi
+elif want; then abort_scenario "участники не запустились"; fi
+stop_fake_ai
+
+scenario s26 "ночь: «1», «1» → дежурный не берёт → 86 + 86б → ИИ «…я все докладно запишу», перезвон невідкладний"
+write_night_ai
+if want && start_fake_ai && start_gateway "${NIGHT_ENV[@]}" VG_AI_EL_URL="$AI_URL" && start_peer mgr "$MGR_PORT" 4200 "$MANAGER_URI" "" \
+  && start_peer client "$CLIENT_PORT" 4100 "sip:$ALLOWED_NUM@127.0.0.1:$CLIENT_PORT"; then
+  peer_cmd client m "$GW_URI"
+  if wait_until 15 trace_has '84-duty-menu\.wav'; then
+    sleep 0.8
+    peer_cmd client '#' 1
+    if wait_until 10 trace_has '"tag":"dutyConfirm"'; then
+      sleep 0.3
+      peer_cmd client '#' 1
+      if wait_until 40 journal_ge 1; then
+        sleep 0.5
+        stop_peers
+        stop_gateway
+        stop_fake_ai
+        check
+      else abort_scenario "за 40 с после второй «1» звонок не закончился"; fi
+    else abort_scenario "за 10 с после первой «1» нет 18б"; fi
+  else abort_scenario "за 15 с не заиграло меню 84"; fi
+elif want; then abort_scenario "участники не запустились"; fi
+stop_fake_ai
+
+scenario s27 "ночь без ИИ (агента нет): меню играет; без нажатия → 83 «Вам обов’язково передзвонять» и отбой"
+if want && start_gateway "${NIGHT_ENV[@]}" && start_peer client "$CLIENT_PORT" 4100 "sip:$ALLOWED_NUM@127.0.0.1:$CLIENT_PORT"; then
+  peer_cmd client m "$GW_URI"
+  if wait_until 20 journal_ge 1; then
+    sleep 0.5
+    stop_peers
+    stop_gateway
+    check
+  else abort_scenario "за 20 с звонок не закончился"; fi
+elif want; then abort_scenario "участники не запустились"; fi
+
+# Ночью в очереди: невідкладний клиент (allowed), обычный (denied) и «последний клиент» менеджера — набирать только первого
+seed_night_pending() {
+  mkdir -p "$SDIR/data" && chmod 700 "$SDIR/data"
+  "$NODE" -e 'const fs=require("fs");const [f,l,mgr,urgent,plain]=process.argv.slice(1);const now=Date.now()
+fs.writeFileSync(f,JSON.stringify({v:1,pending:[{id:"seed-u",managerKey:mgr,clientNumber:urgent,gcid:null,serviceRequestId:null,card:"Дзвонить клієнт.",ts:now-3600000,afterHoursUrgent:true},{id:"seed-p",managerKey:mgr,clientNumber:plain,gcid:null,serviceRequestId:null,card:"Дзвонить клієнт.",ts:now-60000}]}),{mode:0o600})
+fs.writeFileSync(l,JSON.stringify({v:1,managers:{[mgr]:{number:plain,ts:now}}}),{mode:0o600})' \
+    "$SDIR/data/callbacks.json" "$SDIR/data/last-clients.json" "$MANAGER_E164" "$ALLOWED_E164" "+380${DENIED_NUM#0}"
+}
+
+scenario s28 "ночью менеджер перезванивает через 901: только невідкладний клиент, приветствие 89 → REFER → connected_callback"
+seed_night_pending
+if want && start_gateway "${NIGHT_ENV[@]}" VG_CB_GREETING_WAV= && start_peer mgr "$MGR_PORT" 4200 "$MANAGER_URI" "" \
+  && start_peer client "$CLIENT_PORT" 4100 "sip:$ALLOWED_NUM@127.0.0.1:$CLIENT_PORT" 200; then
+  peer_cmd mgr m "$GW_URI"
+  wait_until 10 trace_has '"tag":"pin"' && sleep 0.3
+  peer_cmd mgr '#' "$MANAGER_PIN"
+  if wait_until 25 journal_ge 1; then
+    sleep 2
+    peer_cmd mgr ha
+    sleep 0.7
+    stop_peers
+    stop_gateway
+    check
+  else abort_scenario "за 25 с перезвон не состоялся"; fi
+elif want; then abort_scenario "участники не запустились"; fi
 
 # ---------- підсумок ----------
 

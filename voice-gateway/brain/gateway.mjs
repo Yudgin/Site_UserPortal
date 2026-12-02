@@ -22,7 +22,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
 import { Writable } from 'node:stream'
-import { loadConfig, extUri, isOff, portsError, NO_ANSWER_MODES, CLIENT_PROMPT_KEYS, DS_PROMPT_KEYS } from './config.mjs'
+import { loadConfig, extUri, isOff, portsError, NO_ANSWER_MODES, CLIENT_PROMPT_KEYS, DS_PROMPT_KEYS, AFTER_HOURS_REQUIRED, DUTY_REQUIRED } from './config.mjs'
 import { startEngine } from './engine.mjs'
 import { createDispatcher, callerAllowed, managerCaller, externalCallbackOn, maskNumber } from './flow.mjs'
 import { makeCallbackStore, resolveManagers, isInternalKey, partyKey, managerGroupOf, strictPhone } from './callbacks.mjs'
@@ -30,7 +30,7 @@ import { buildCard } from './card.mjs'
 import { makeTts, readWavInfo, isTelephonyWav } from './tts.mjs'
 import { makeTokenSource, accessSecret } from './gcp.mjs'
 import { makeJournal } from './journal.mjs'
-import { ensurePrivateDir, makeDailyLog, pruneGatewayData, makeVoicemailPath, ensureBeep, ensureRingback, repairVoicemailHeaders, repairWavHeader, findGitRoot, saveAiTranscript, updateAiTranscript } from './storage.mjs'
+import { ensurePrivateDir, makeDailyLog, pruneGatewayData, makeVoicemailPath, makeDutyRecordPath, ensureBeep, ensureRingback, repairVoicemailHeaders, repairWavHeader, findGitRoot, saveAiTranscript, updateAiTranscript } from './storage.mjs'
 import { startAudioServer } from './audiosock.mjs'
 import { createAgent } from './agent.mjs'
 import { makeElevenLabsProvider } from './realtime-elevenlabs.mjs'
@@ -41,6 +41,8 @@ import { makeStaffState } from './staffstate.mjs'
 import { makeRouteEvents } from './routeevents.mjs'
 import { fetchConversationCost, costLine } from './aicost.mjs'
 import { makeResendLink } from './resend.mjs'
+import { makeDutyLimits } from './dutylimits.mjs'
+import { makeStt } from './stt.mjs'
 
 // ---------- аргументи ----------
 
@@ -293,6 +295,75 @@ export function greetingLine(config) {
     : 'VG_GREETING=brand не действует: ИИ выключен (нет VG_ANSWER_MODE=ai / VG_NO_ANSWER_MODE=ai)'
 }
 
+// ---------- неробочий час: своє меню «натисніть один» (записка runferry-briefs/telephony/after-hours-menu-2026-12-02.md) ----------
+
+const AFTER_HOURS_LABELS = {
+  brandGreeting: '79 «Вас вітає компанія Runferry!»', afterHoursOpen: '84а «…зараз неробочий час»', dutyMenu: '84 меню «натисніть один»',
+  dutyMenuShort: '84 меню, короткий вариант', dutyWarn: '18а предупреждение', dutyConfirm: '18б «Щоб з’єднатися, натисніть один»',
+  dutyConnecting: '85 «З’єднуємо вас з оператором…»', dutyConnectingNoRec: '85 без записи', dutyFailed: '86 «оператор зараз не відповідає»', markedUrgent: '86б «позначили як невідкладне»',
+  dutyUnavailable: '87 «зараз не можемо з’єднати»', nightCallback: '83 «Вам обов’язково передзвонять»', nightNoCallback: '83б «зателефонуйте пізніше»',
+}
+const maskKey = (k) => (isInternalKey(k) ? k : maskNumber(k) || '?')
+
+// Перевірки на старті: меню лише з VG_ANSWER_MODE=ai і VG_GREETING=brand і лише з ЗАПИСАНИМИ фразами (синтезу немає);
+// без 79/84а/83/83б нічний режим вимкнено; без фраз меню — лише привітання й ШІ. VG_ANSWER_SCOPE=night|all — лише з
+// робочим нічним режимом, інакше test (решта номерів — «зайнято», як було). Повертає {menu, scope, problems}.
+export function setupAfterHours(config, { exists = fs.existsSync, check = (label, file) => file, warn: w = () => {} } = {}) {
+  const scopeWanted = config.answerScope || 'test'
+  if (!config.afterHoursMenu) {
+    if (scopeWanted !== 'test') {
+      w(`VG_ANSWER_SCOPE=${scopeWanted} без VG_AFTER_HOURS_MENU=1 — отвечаю только тестовым номерам (остальным «занято»)`)
+      config.answerScope = 'test'
+    }
+    return { menu: false, scope: config.answerScope }
+  }
+  const off = (why) => {
+    w(`нерабочее время: своё меню выключено — ${why}`)
+    config.afterHoursMenu = false
+    if (config.answerScope !== 'test') {
+      w(`VG_ANSWER_SCOPE=${config.answerScope} не включён: ночной режим не готов — отвечаю только тестовым номерам`)
+      config.answerScope = 'test'
+    }
+    return { menu: false, scope: config.answerScope }
+  }
+  if (config.answerMode !== 'ai') return off('нужен VG_ANSWER_MODE=ai')
+  if (config.greetingMode !== 'brand') return off('нужен VG_GREETING=brand (тексты 79/84а — в стиле brand)')
+  if (!config.workHours?.length) return off('не задан рабочий график (VG_WORK_HOURS)')
+  const missing = []
+  for (const [k, file] of Object.entries(config.afterHoursPromptFiles || {})) {
+    if (!config.prompts[k] && file && exists(file)) config.prompts[k] = check(AFTER_HOURS_LABELS[k] || k, file)
+    if (!config.prompts[k]) missing.push(k)
+  }
+  const req = AFTER_HOURS_REQUIRED.filter((k) => missing.includes(k))
+  if (req.length) return off(`нет записей ${req.map((k) => AFTER_HOURS_LABELS[k] || k).join(', ')} (VG_PROMPTS_DIR или VG_*_WAV)`)
+  if (config.dutyError) w(`${config.dutyError} — меню «1» не будет`)
+  const dutyKeys = [...new Set((config.duty || []).flatMap((s) => s.keys))]
+  const strangers = dutyKeys.filter((k) => !managerGroupOf(k, config.managers))
+  if (strangers.length) w(`VG_DUTY: ключи ${strangers.map(maskKey).join(', ')} не в VG_MANAGERS — им шлюз звонить не будет`)
+  const noMenu = DUTY_REQUIRED.filter((k) => missing.includes(k))
+  if (noMenu.length) w(`нет записей меню (${noMenu.map((k) => AFTER_HOURS_LABELS[k] || k).join(', ')}) — ночью только приветствие и ИИ, без «1»`)
+  if (!(config.duty || []).length && !config.dutyError) w('VG_DUTY не задан — дежурных нет: ночью только приветствие и ИИ, без «1»')
+  // днём посторонний клиент услышал бы пробный синтез 82/13–17 (VG_CLIENT_SYNTH=trial — только для тестовых номеров)
+  if (config.answerScope === 'all' && config.clientSynth === 'trial') {
+    w('VG_ANSWER_SCOPE=all при VG_CLIENT_SYNTH=trial — днём клиенты услышали бы пробные фразы; принимаю всех только ночью (night)')
+    config.answerScope = 'night'
+  }
+  // привітання клієнта на передзвоні — 89 (затверджено), якщо свого VG_CB_GREETING_WAV немає
+  if (!config.prompts.cbGreeting && config.cbGreetingDefault && exists(config.cbGreetingDefault)) config.prompts.cbGreeting = check('89 приветствие при перезвоне', config.cbGreetingDefault)
+  return { menu: true, scope: config.answerScope, duty: noMenu.length || !dutyKeys.length ? 0 : dutyKeys.length - strangers.length }
+}
+
+// Рядок стану нічного режиму (лише коли ввімкнено)
+export function afterHoursLine(config, { stt = false } = {}) {
+  if (!config.afterHoursMenu) return null
+  const days = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб']
+  const hm = (m) => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+  const slots = (config.duty || []).map((s) => `${[...s.days].map((d) => days[d]).join(',')} ${hm(s.from)}–${hm(s.to)} → ${s.keys.map(maskKey).join(', ')}`)
+  const menu = DUTY_REQUIRED.every((k) => config.prompts?.[k]) && slots.length
+  const scope = { test: 'только тестовые номера', night: 'ночью — все клиенты, днём — только тестовые', all: 'все клиенты' }[config.answerScope] || config.answerScope
+  return `нерабочее время${config.afterHoursMenu === 'test' ? ' (VG_AFTER_HOURS_MENU=test — меню только тестовым номерам)' : ''}: своё меню (79 + 84а${menu ? `, «1» → дежурный: ${slots.join('; ')} (${config.dutyTz})` : ', без «1»'}); дежурному ${config.dutyRingSec} с, гудки клиенту ≤ ${config.dutyMaxWaitSec} с; запись ${config.dutyRecordSec} с${stt ? ' + расшифровка' : ''}; лимиты: номер ${config.dutyAttemptsHour}/ч и ${config.dutyConnect12h}/12 ч, дежурный ${config.dutyCalls12h}/12 ч и занят ${config.dutyBusyMin} мин; принимаю: ${scope}`
+}
+
 // ---------- головне ----------
 
 async function main() {
@@ -422,13 +493,15 @@ async function main() {
   // Не вийшло — фразу пропускаємо (дзвінок іде далі); синтез пробуємо знову з наступним дзвінком, не частіше раз на хвилину.
   const PROMPT_LABELS = { confirm: 'вопрос менеджеру «1 / 2»', busy: '«линия занята» клиенту', cbConnecting: '«соединяем с клиентом» менеджеру', cbNone: '«нет ждущих клиентов» менеджеру', cbGreeting: 'приветствие клиенту при перезвоне', cbNoAnswer: '«клиент не отвечает» менеджеру', pin: '«введите пин-код» менеджеру', cbClientBusy: '«клиент говорит с ИИ, перезвоните» менеджеру',
     mgrJoin: '«клиент на линии с ИИ — соединяю» менеджеру', mgrJoinPlain: '«клиент на линии — соединяю» менеджеру', mgrJoinBusy: '«клиента уже соединяют» менеджеру', mgrJoinGone: '«клиент положил трубку» менеджеру',
-    mgrJoinTail: '«з’єдную» менеджеру (конец MGR-JOIN)',
+    mgrJoinTail: '«з’єдную» менеджеру (конец MGR-JOIN)', cbNoneNight: '«ночью перезваниваем только невідкладним» сотруднику',
     intro: 'вступление 80 клиенту (полное)', introShort: 'вступление 80 клиенту (короткое)', joinClient: '«менеджер уже на линии» клиенту (81)', aiDown: '«соединяем с оператором» клиенту (82, полная)', aiDownShort: '«соединяем с оператором» клиенту (82, короткая)', aiDownNight: '«нерабочее время, вам перезвонят» клиенту (83)',
     dsTalked: '«мы недавно разговаривали» (13, полная)', dsTalkedShort: '«мы недавно разговаривали» (13, короткая)', dsCalled: '«мы недавно звонили» (14, полная)', dsCalledShort: '«мы недавно звонили» (14, короткая)',
     dsGeneral: '«соединяем с менеджером, который занимается обращением» (15, полная)', dsGeneralShort: '(15, короткая)', dsFailed: '«соединить не удалось» (16)', dsNoAi: '«вам перезвонят» (17, полная)', dsNoAiShort: '«вам перезвонят» (17, короткая)' }
-  for (const [name, file] of [...Object.entries(config.promptFiles), ...Object.entries(config.aiFirstPromptFiles || {})]) {
+  for (const [name, file] of [...Object.entries(config.promptFiles), ...Object.entries(config.aiFirstPromptFiles || {}), ...Object.entries(config.nightStaffPromptFiles || {})]) {
     if (file) config.prompts[name] = checkPrompt(PROMPT_LABELS[name] || name, path.resolve(file), { required: false })
   }
+  // Неробочий час зі своїм меню — до синтезу фраз (від нього залежить, які внутрішні фрази потрібні)
+  setupAfterHours(config, { check: (label, file) => checkPrompt(label, path.resolve(file), { required: false }), warn })
   let promptsAt = 0
   let promptsBusy = false
   // Клієнтські фрази 80–83 шлюз синтезує лише як ПРОБНІ (VG_CLIENT_SYNTH=trial) і лише для тестових номерів
@@ -437,7 +510,7 @@ async function main() {
   if (config.clientSynth === 'trial' && !clientTrial) warn('VG_CLIENT_SYNTH=trial без VG_ALLOWED_CALLERS — клиентские фразы 80–83 не синтезирую (проба — только на тестовых номерах)')
   // «‖» у текстах черновика — пауза диктора; синтез отримує звичайні речення
   const promptText = (k) => {
-    const t = config.promptTexts[k] ?? config.joinPromptTexts?.[k] ?? (CLIENT_PROMPT_KEYS.includes(k) ? config.clientTrialTexts?.[k] : null)
+    const t = config.promptTexts[k] ?? config.joinPromptTexts?.[k] ?? config.nightStaffTexts?.[k] ?? (CLIENT_PROMPT_KEYS.includes(k) ? config.clientTrialTexts?.[k] : null)
     return t ? speakable(t) : null
   }
   const dsOn = config.answerMode === 'ai' && !!config.dsSource && config.dsSource !== 'off'
@@ -447,9 +520,11 @@ async function main() {
   // VG_GREETING=brand: вступ 80 не грає ніде — не синтезуємо
   const promptNeeded = (k) => (!['busy', 'cbGreeting'].includes(k) || clientTrial) && (k !== 'pin' || externalCallbackOn(config)) && (k !== 'cbClientBusy' || config.noAnswerMode === 'ai' || config.answerMode === 'ai') &&
     (!['intro', 'introShort'].includes(k) || config.greetingMode !== 'brand') &&
-    (!(k in (config.joinPromptTexts || {})) || config.joinOnCallback === true) &&
+    // «Клієнт поклав слухавку.» — і черговому (нічне меню); фраза «ночью только невідкладні» — лише з нічним меню
+    (!(k in (config.joinPromptTexts || {})) || config.joinOnCallback === true || (k === 'mgrJoinGone' && !!config.afterHoursMenu)) &&
+    (!(k in (config.nightStaffTexts || {})) || !!config.afterHoursMenu) &&
     (!CLIENT_PROMPT_KEYS.includes(k) || (clientTrial && (k === 'joinClient' ? config.joinOnCallback === true : DS_PROMPT_KEYS.includes(k) ? dsOn : config.answerMode === 'ai')))
-  const allPromptKeys = [...Object.keys(config.promptTexts), ...Object.keys(config.joinPromptTexts || {}), ...CLIENT_PROMPT_KEYS]
+  const allPromptKeys = [...Object.keys(config.promptTexts), ...Object.keys(config.joinPromptTexts || {}), ...Object.keys(config.nightStaffTexts || {}), ...CLIENT_PROMPT_KEYS]
   const missingPrompts = () => allPromptKeys.filter((k) => !config.prompts[k] && promptNeeded(k) && promptText(k))
   const synthPrompts = async (first = false) => {
     const missing = missingPrompts()
@@ -541,8 +616,8 @@ async function main() {
           // afterHours — повний варіант першої фрази й нічні правила; callbackTo / exceptionsOnly / secondLineConfirmed / dsWhy —
           // гілки обговорення (черга B)
           // greeting — VG_GREETING (сценарій кладе 'brand' у сесію лише в цьому режимі; немає — disclose, як і було)
-          instructions: buildInstructions({ kind: o.kind, hoursText: hours, category: o.category, transferAllowed: o.transferAllowed, statusDetail: config.aiStatusDetail, note: o.note, v2: o.v2 === true, transferMode: config.aiFirstTransfer, failedBy: o.failedBy, afterHours: o.afterHours === true, callbackTo: o.callbackTo, exceptionsOnly: o.exceptionsOnly === true, secondLineConfirmed: o.secondLineConfirmed === true, dsWhy: o.dsWhy ?? null, needsTerms: o.needsTerms, urgentOnly: o.urgentOnly, resendAllowed: o.resendAllowed, callbackStored: o.callbackStored, greeting: o.greeting === 'brand' ? 'brand' : 'disclose' }),
-          firstMessage: firstMessageFor({ kind: o.kind, variant: o.variant, intro: o.intro === true, note: o.note, v2: o.v2 === true, failedBy: o.failedBy, afterHours: o.afterHours === true, category: o.category, needsTerms: o.needsTerms, announced: o.announced, callbackStored: o.callbackStored, greeting: o.greeting === 'brand' ? 'brand' : 'disclose' }),
+          instructions: buildInstructions({ kind: o.kind, hoursText: hours, category: o.category, transferAllowed: o.transferAllowed, statusDetail: config.aiStatusDetail, note: o.note, v2: o.v2 === true, transferMode: config.aiFirstTransfer, failedBy: o.failedBy, afterHours: o.afterHours === true, callbackTo: o.callbackTo, exceptionsOnly: o.exceptionsOnly === true, secondLineConfirmed: o.secondLineConfirmed === true, dsWhy: o.dsWhy ?? null, needsTerms: o.needsTerms, urgentOnly: o.urgentOnly, resendAllowed: o.resendAllowed, callbackStored: o.callbackStored, greeting: o.greeting === 'brand' ? 'brand' : 'disclose', night: o.night || null, promise: o.promise || null }),
+          firstMessage: firstMessageFor({ kind: o.kind, variant: o.variant, intro: o.intro === true, note: o.note, v2: o.v2 === true, failedBy: o.failedBy, afterHours: o.afterHours === true, category: o.category, needsTerms: o.needsTerms, announced: o.announced, callbackStored: o.callbackStored, greeting: o.greeting === 'brand' ? 'brand' : 'disclose', night: o.night || null, promise: o.promise || null }),
           // Інструменти цієї сесії: без права з'єднати (неробочий час, ліміт з'єднань) модель transfer_to_manager не бачить
           tools: toolsFor({ transfer: o.transferAllowed, resend: o.resendAllowed }).map((t) => t.name),
         },
@@ -592,7 +667,7 @@ async function main() {
   }
   // Гудки, поки шлюз дзвонить менеджеру в нових гілках (VG_HOLD_TONE=ringback) і ведучому в обговоренні: свій файл
   // (VG_RINGBACK_WAV) або один раз згенерований тон 425 Гц (1 с звук / 4 с тиша) у кеші
-  if (config.holdTone === 'ringback' || dsOn) {
+  if (config.holdTone === 'ringback' || dsOn || config.afterHoursMenu) {
     if (config.ringbackFile) config.ringbackFile = checkPrompt('гудки', path.resolve(config.ringbackFile), { required: false })
     if (!config.ringbackFile) {
       try {
@@ -613,6 +688,9 @@ async function main() {
   } catch (e) {
     warn(`передзвоны: ${e.message}`)
   }
+  // Нічне меню: ліміти термінових з'єднань (<data>/duty-limits.json, 0600) і розшифровка запису 8 с (Scribe, той самий ключ)
+  const dutyLimits = config.afterHoursMenu ? makeDutyLimits({ dataDir: config.dataDir, attemptsPerHour: config.dutyAttemptsHour, connectionsPer12h: config.dutyConnect12h, dutyCallsPer12h: config.dutyCalls12h, busyMin: config.dutyBusyMin, log: warn }) : null
+  const stt = config.afterHoursMenu && Number(config.dutyRecordSec) > 0 && config.ttsEnabled ? makeStt({ getApiKey }) : null
   // Обговорення (черга B): перевірки при старті й пропуски ведучих (<data>/staff-state.json, 0600)
   let staffState = null
   let routeEvents = null
@@ -709,8 +787,10 @@ async function main() {
   if (config.greetingModeBad) warn(`VG_GREETING=${clean(process.env.VG_GREETING, 20)}: неизвестное значение (disclose | brand) — приветствие как раньше (disclose)`)
   const greetLine = greetingLine(config)
   if (greetLine) status(greetLine)
+  const nightLine = afterHoursLine(config, { stt: !!stt })
+  if (nightLine) status(nightLine)
   const internal = config.allowedInternal.length ? `внутренние ${config.allowedInternal.join(', ')}` : 'внутренние'
-  if (!config.allowedCallers.length) status('ВНИМАНИЕ: список разрешённых звонящих пуст — все внешние звонки получат «занято» и пойдут дальше по сценарию Binotel. Задайте VG_ALLOWED_CALLERS или --allow.')
+  if (!config.allowedCallers.length && config.answerScope === 'test') status('ВНИМАНИЕ: список разрешённых звонящих пуст — все внешние звонки получат «занято» и пойдут дальше по сценарию Binotel. Задайте VG_ALLOWED_CALLERS или --allow.')
   status(`разрешены: ${config.allowedCallers.join(', ') || 'никто'} + ${internal} + менеджеры; синтез ${config.ttsEnabled ? 'вкл' : 'выкл'}; поиск ${config.lookupEnabled ? 'вкл' : 'выкл'}${config.genericCardFile ? '; общая карточка есть' : ''}${config.trace ? '; трасса вкл' : ''}`)
 
   // ---------- рушій: запуск і перезапуск після падіння ----------
@@ -750,6 +830,9 @@ async function main() {
       tts,
       voicemailPath: (o) => makeVoicemailPath({ dataDir: config.dataDir, timeZone: config.timeZone, ...o }),
       callbacks,
+      dutyLimits,
+      stt,
+      dutyRecordPath: (o) => makeDutyRecordPath({ dataDir: config.dataDir, timeZone: config.timeZone, ...o }),
       // Рушій без звуку до мозку (ready.audio) — сесії ШІ немає: available() === false, і сценарій іде рівно як busy
       // (у неробочий час теж набирає менеджера, а не каже клієнту «лінія зайнята» без жодного дзвінка)
       ai: aiFactory
@@ -864,7 +947,7 @@ async function main() {
           if (mc?.external && !externalCallbackOn(config)) status(`входящий с внешнего номера менеджера ${maskNumber(ev.number) || '?'} — отклоняю (486): перезвон с внешних номеров выключен${gcid}`)
           else if (mc) status(`входящий от менеджера ${clean(ev.number || '?', 40)} — перезвон клиенту${mc.external ? ' (нужен PIN)' : ''}${gcid}`)
           else if (callerAllowed(ev, config)) status(`входящий: ${clean(ev.number || ev.from || '?', 40)}${ev.name ? ` «${clean(ev.name, 60)}»` : ''}${gcid}`)
-          else status(`входящий с номера не из списка: ${maskNumber(ev.number) || '?'}${gcid}`) // чужих не показуємо повністю
+          else status(`${config.answerScope === 'test' ? 'входящий с номера не из списка' : 'входящий клиент'}: ${maskNumber(ev.number) || '?'}${gcid}`) // чужих не показуємо повністю
           synthPrompts() // якщо якоїсь фрази ще немає — ще спроба синтезу (не частіше раз на хвилину)
           break
         }

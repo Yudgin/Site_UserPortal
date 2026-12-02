@@ -147,8 +147,8 @@
 // (callback_cancelled).
 import { clientDialUri, isInternalKey, managerGroupOf, managerKeyOf, partyKey, resolveManagers, strictPhone } from './callbacks.mjs'
 import { validPin } from './config.mjs'
-import { requestStatusFor, stripVoiceTags, speakable, CALLBACK_PROMISE, LINK_MANAGER, LINK_ACCEPTED } from './aiprompt.mjs'
-import { inHours, callbackUntilMs } from './hours.mjs'
+import { requestStatusFor, stripVoiceTags, speakable, CALLBACK_PROMISE, LINK_MANAGER, LINK_ACCEPTED, nightCannotText } from './aiprompt.mjs'
+import { inHours, callbackUntilMs, dutyKeysAt, afterHoursPromiseMs, addWorkHours, promiseWords } from './hours.mjs'
 import { hidePhones, dsCardText } from './card.mjs'
 import { discussionFor, dsRequestFor, dsNeedsCalls, resolveLead, routeFor, dsJournal } from './route.mjs'
 
@@ -235,6 +235,10 @@ const INTRO_XFER_WAIT_MS = 15000 // «1» під час вступу 80 (зап�
 const SUMMARY_MAX = 150 // резюме для менеджера, що приєднується (MGR-JOIN), — коротке, без телефонів
 const TIMEOUT = Symbol('timeout')
 const AI_KINDS = ['first', 'after_hours', 'discussion_failed', 'discussion_unavailable', 'discussion_after_hours']
+// Нічне меню: «1» вже після меню приймаємо, поки ШІ не заговорив, і ще стільки після його першого звуку
+const MENU_DIGIT_GRACE_MS = 300
+const DUTY_STT_WAIT_MS = 3500 // розшифровка 8 с слів клієнта для картки черговому — не довше
+const MENU_LATE_MS = 2000 // ШІ недоступний: стільки після меню ще чекаємо «1», потім 83
 // Резюме звернення для MGR-JOIN: без телефонів, ≤ SUMMARY_MAX знаків по межі слова, без розділового знака в кінці
 export const joinSummary = (q) => {
   let t = hidePhones(String(q ?? '')).replace(/\s+/g, ' ').trim()
@@ -270,7 +274,7 @@ export function makeBreaker(spec, clock, log = () => {}) {
 // Черга B: staffState — пропуски й пауза ведучих (staffstate.mjs); staffBusy(group) — чи ведучий зараз на іншому дзвінку
 // шлюзу (дає диспетчер); appCalls(srId) → дзвінки заявки | null (lookup.mjs recentAppCalls); routeEvent(e) — подія для
 // сервера режиму обговорення (routeevents.mjs; null — вимкнено)
-export function createFlow({ incoming, config, send, clock, lookup = null, buildCard, tts = null, voicemailPath = null, callbacks = null, partyBusy = null, ai = null, log = () => {}, onDone = () => {}, onExtra = () => {}, rejectReason = null, breaker = null, joinBusy = false, staffState = null, staffBusy = null, appCalls = null, routeEvent = null, resendLink = null }) {
+export function createFlow({ incoming, config, send, clock, lookup = null, buildCard, tts = null, voicemailPath = null, callbacks = null, partyBusy = null, ai = null, log = () => {}, onDone = () => {}, onExtra = () => {}, rejectReason = null, breaker = null, joinBusy = false, staffState = null, staffBusy = null, appCalls = null, routeEvent = null, resendLink = null, dutyLimits = null, stt = null, dutyRecordPath = null }) {
   const A = incoming.call
   const number = String(incoming.number ?? '').trim()
   const gcid = incoming.gcid ?? null
@@ -286,10 +290,15 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // клієнт (інакше шлюз набрав би менеджера йому ж самому)
   const externalDenied = !!mc?.external && !externalCallbackOn(config)
   const pinRequired = !!mc?.external && !externalDenied && validPin(config.managerPin) // nopin — без PIN
-  const allowed = callback ? !externalDenied : callerAllowed(incoming, config) // менеджери — завжди (зовнішні — з PIN)
+  const testCaller = callback ? !externalDenied : callerAllowed(incoming, config) // менеджери — завжди (зовнішні — з PIN)
+  // VG_ANSWER_SCOPE (записка after-hours-menu-2026-12-02): night — у неробочий час шлюз бере всіх клієнтів, all — завжди.
+  // Номер такого клієнта в статус і журнал — усе одно маскою (повністю — лише тестові номери)
+  const scopeOpen = !callback && !isInternal(number, gcid) && (config.answerScope === 'all' ||
+    (config.answerScope === 'night' && !!config.workHours?.length && !inHours(config.workHours, new Date(clock.now()), config.timeZone || 'Europe/Kyiv')))
+  const allowed = testCaller || scopeOpen
   const phone = internal ? null : strictPhone(number)
-  // Чужий номер (його відхиляємо) у статус і журнал — лише маскою
-  const shownNumber = allowed ? phone || number || null : maskNumber(phone || number)
+  // Чужий номер (його відхиляємо або взяли за VG_ANSWER_SCOPE) у статус і журнал — лише маскою
+  const shownNumber = testCaller ? phone || number || null : maskNumber(phone || number)
   const who = callback ? `${shownNumber || 'менеджер'}, перезвон` : shownNumber || 'без номера'
   // Номер клієнта на передзвоні: повністю — лише тестовий з allowedCallers, інакше маскою (як для відхилених)
   const clientShown = (n) => (isAllowed(n, config.allowedCallers) ? strictPhone(n) || n : maskNumber(n))
@@ -419,6 +428,14 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   let pre = null
   let greetIntro = false
   let classicDown = false
+  // Неробочий час зі своїм меню (записка after-hours-menu-2026-12-02): night — {step, queue, menu: {ok, why}, earlyOne, short,
+  // keys (ключі чергових на момент відповіді), tried, lead, warn: warn|confirm|wait, warnPlayed, agreed: dtmf|voice, rec:
+  // {state, file, sec, text}, failed, failedDuty, menuPlayed, aiWindow, aiSpokeAt, notes, numberKind, voiceDuty, hungUp};
+  // dutyRound — зараз дзвонимо черговому після другої «1» (шлях кнопок; голосовий шлях — night.voiceDuty)
+  let night = null
+  let dutyRound = false
+  // Номер, якому не передзвонимо: прихований / закордонний (передзвін зберігається лише для +380)
+  const numberKind = phone ? null : /\d{7,}/.test(String(number).replace(/\D/g, '')) && !isInternal(number, gcid) ? 'foreign' : 'hidden'
   const routeSent = []
   const tm = {} // іменовані таймери
 
@@ -455,10 +472,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   const legReady = (leg) => leg.confirmed && (leg.media || leg.grace)
   // На A вже не граємо привітання/утримання: розмова, пошта, остання фраза або дзвінок скінчився
   const clientBusy = () => phase === 'bridged' || phase === 'connected' || phase === 'voicemail' || phase === 'notice' || phase === 'ai' || phase === 'done' ||
-    phase === 'route' || phase === 'joining' || phase === 'joinGone' || phase === 'prelude' || phase === 'xferWait'
+    phase === 'route' || phase === 'joining' || phase === 'joinGone' || phase === 'prelude' || phase === 'xferWait' ||
+    phase === 'night' || phase === 'dutyWarn' || phase === 'dutyConn' || phase === 'nightNote' || phase === 'dutyGone' || (dutyRound && night?.rec?.state === 'rec')
   // Що грати клієнту, поки дзвонимо менеджеру: гудки (VG_HOLD_TONE=ringback) — у нових гілках (набір на прохання ШІ, після
   // 82, у тому числі після 80 + 82 запобіжника), інакше — звичне утримання. Ведучому в обговоренні — завжди гудки, якщо файл є
-  const holdFileNow = () => (config.ringbackFile && (dsRound || (config.holdTone === 'ringback' && (aiRound > 0 || aiDownRound || classicDown))) ? config.ringbackFile : config.holdFile)
+  const holdFileNow = () => (config.ringbackFile && (dsRound || dutyRound || night?.voiceDuty || (config.holdTone === 'ringback' && (aiRound > 0 || aiDownRound || classicDown))) ? config.ringbackFile : config.holdFile)
   // Неробочий час за розкладом (для варіанта фраз: уночі повний, днём короткий — як у 00)
   const nightNow = () => !!config.workHours?.length && !inHours(config.workHours, new Date(clock.now()), config.timeZone || 'Europe/Kyiv')
   // Клієнтська фраза з двома варіантами: name — повний (уночі), nameShort — короткий (днём); є лише один — граємо його
@@ -499,6 +517,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     }
     if (!callback && config.answerMode === 'ai') {
       v2 = true
+      if (nightMenuOn()) return startNight()
       return startRoute()
     }
     // Режим ai задано, але ШІ немає або спрацював запобіжник — старий режим (у журнал — чому)
@@ -792,6 +811,643 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     prelude('dsFailed', () => (aiReady() ? startAi('discussion_failed') : notice(pendingCb?.stored ? 'dsNoAi' : null, 'ds_callback')))
   }
 
+
+  // ---------- неробочий час: своє меню «натисніть один» (записка runferry-briefs/telephony/after-hours-menu-2026-12-02.md) ----------
+  // Лише VG_ANSWER_MODE=ai + VG_GREETING=brand + VG_AFTER_HOURS_MENU=1 і записані 79/84а. Перезвін — одразу після відповіді
+  // (для +380). 79 «Вас вітає…» + 84а «…фахівців немає на місці»; є вільний черговий, ліміт номера не вичерпано, перезвін
+  // збережено, фрази зіграли — меню 84 (повторний дзвінок — короткий). «1» під час 79/84а запам'ятовується (меню тоді
+  // пропускаємо), під час меню й після нього — поки ШІ не заговорив. «1» → 18а (цифри не рахуються) → 18б → друга «1»
+  // (≤ dutyPressSec) → 85 → сигнал → запис до dutyRecordSec і одночасно набір чергового (25 с, черга, усього ≤ dutyMaxWaitSec,
+  // «1» без повтору ≤ dutyConfirmSec) → REFER. Не взяв — 86 + 86б → ШІ (або 83, якщо ШІ недоступний). Без натискання — ШІ.
+  // Меню й черговий не залежать від ШІ.
+
+  // VG_AFTER_HOURS_MENU=test — меню лише тестовим номерам (VG_ALLOWED_CALLERS), решта чує те, що й раніше
+  const nightMenuOn = () => !callback && (config.afterHoursMenu === true || (config.afterHoursMenu === 'test' && testCaller)) && brandGreeting && !!config.workHours?.length &&
+    !inHours(config.workHours, new Date(clock.now()), config.timeZone || 'Europe/Kyiv') && !!prompt('brandGreeting') && !!prompt('afterHoursOpen')
+  const tzKyiv = () => config.timeZone || 'Europe/Kyiv'
+  // Обіцяний строк передзвону: у неробочий час — до callbackPromiseHour найближчого робочого дня, удень — 8 робочих годин
+  const promiseMs = () => (nightNow()
+    ? afterHoursPromiseMs(config.workHours, clock.now(), Number(config.callbackPromiseHour ?? 12) || 12, tzKyiv())
+    : addWorkHours(config.workHours, clock.now(), 8, tzKyiv()))
+  // Словами для ШІ — лише коли працюють зведення й повідомлення (VG_CALLBACK_PROMISE_EXACT=1); інакше «найближчого робочого дня»
+  const promiseWordsNow = () => (config.callbackPromiseExact === true ? promiseWords(promiseMs(), clock.now(), tzKyiv()) : null)
+  const wait = (ms) => new Promise((resolve) => { const h = clock.setTimeout(() => { timers.delete(h); resolve() }, ms); timers.add(h) })
+
+  function startNight() {
+    phase = 'night'
+    greeting = 'off'
+    route = { branch: 'after_hours', why: 'menu', dataMs: null, decidedBy: null }
+    const keys = dutyKeysAt(config.duty, new Date(clock.now()), config.dutyTz || 'Europe/Berlin')
+    // повторний дзвінок (у черзі вже є цей номер, свіжий) — короткий варіант меню; дивимось ДО нового запису
+    let short = false
+    let prevNote = null
+    try {
+      const prev = phone && callbacks?.listPending ? callbacks.listPending(null).find((x) => x.clientNumber === phone) : null
+      short = !!prev && clock.now() - Number(prev.ts) < Math.max(0, Number(config.menuShortHours ?? 12) || 0) * 3600000
+      prevNote = prev?.note?.question ? prev.note : null // повторний дзвінок: ШІ знає, про що клієнт питав раніше (5.3)
+    } catch (e) {
+      err('callbacks', e?.message)
+    }
+    night = { prevNote, step: null, queue: ['brandGreeting', 'afterHoursOpen'], menu: null, earlyOne: false, short, keys: [...keys], tried: [], lead: null, warn: null, warnPlayed: false, agreed: null, rec: null, failed: null, failedDuty: false, menuPlayed: false, aiWindow: false, aiSpokeAt: null, notes: null, numberKind, voiceDuty: false, playFailed: false, hungUp: null, dutyWhy: null }
+    mark('night')
+    say(`принят, нерабочее время — приветствие${keys.length ? ', дежурный по расписанию есть' : ', дежурного нет'}${numberKind ? ` (номер ${numberKind === 'hidden' ? 'скрыт' : 'иностранный'} — перезвона не будет)` : ''}`)
+    cardP = prepareCard({ synth: false })
+    savePending()
+    maybeNight()
+  }
+
+  function maybeNight() {
+    if (phase !== 'night' || !night || night.step || legA.down || legA.gone || !legReady(legA)) return
+    nightPlayNext()
+  }
+
+  function nightPlayNext() {
+    if (phase !== 'night' || night.step || legA.down || legA.gone) return
+    const name = night.queue.shift()
+    if (!name) return nightQueueDone()
+    const f = prompt(name)
+    if (!f) {
+      night.playFailed = true
+      err('night', `no prompt ${name}`)
+      if (name === 'afterHoursOpen') return nightAfterOpen()
+      return nightPlayNext()
+    }
+    night.step = name
+    send({ cmd: 'play', call: A, file: f, loop: false, tag: 'night' })
+    mark({ brandGreeting: 'nightGreeting', afterHoursOpen: 'nightOpen', dutyMenu: 'menu', dutyMenuShort: 'menu' }[name] || 'nightPlay')
+    later('nightStep', PROMPT_MAX_MS, () => onNightPlayed(true))
+  }
+
+  function onNightPlayed(failed = false) {
+    if (phase !== 'night' || !night?.step) return
+    cancel('nightStep')
+    const was = night.step
+    night.step = null
+    if (failed) night.playFailed = true
+    if (was === 'dutyMenu' || was === 'dutyMenuShort') {
+      night.menuPlayed = true
+      mark('menuDone')
+    }
+    if (was === 'afterHoursOpen') {
+      mark('nightOpenDone')
+      return nightAfterOpen()
+    }
+    nightPlayNext()
+  }
+
+  // Після 84а: чи грати меню «1» (і чи «1» під час привітання — одразу 18а)
+  function nightAfterOpen() {
+    night.menu = menuCheck()
+    if (night.menu.ok) {
+      if (night.earlyOne) return startDutyWarn()
+      night.queue.push(night.short && prompt('dutyMenuShort') ? 'dutyMenuShort' : 'dutyMenu')
+      return nightPlayNext()
+    }
+    say(`меню «1» не играет (${night.menu.why})`)
+    nightPlayNext()
+  }
+
+  function menuCheck() {
+    if (!night.keys.length) return { ok: false, why: 'no_duty' }
+    if (!['dutyMenu', 'dutyWarn', 'dutyConfirm', 'dutyConnecting', 'dutyFailed', 'dutyUnavailable'].every((k) => prompt(k))) return { ok: false, why: 'no_prompts' }
+    if (night.playFailed) return { ok: false, why: 'play_failed' }
+    if (!phone) return { ok: false, why: numberKind || 'no_number' }
+    if (!pendingCb?.stored) return { ok: false, why: 'no_callback' }
+    try {
+      const c = dutyLimits?.numberCheck?.(phone)
+      if (c && !c.ok) return { ok: false, why: c.why }
+    } catch (e) {
+      err('limits', e?.message)
+    }
+    return pickDuty() ? { ok: true, why: null } : { ok: false, why: night.dutyWhy || 'duty_busy' }
+  }
+
+  // Перший вільний черговий зі списку зміни (ключі з VG_MANAGERS): не зайнятий іншим дзвінком шлюзу, не «зайнятий» після
+  // з'єднання, не вичерпав денний ліміт, ще не пробували в цьому дзвінку
+  // Зміна діє для дзвінків, початих у її межах, плюс 5 хвилин (розділ 12): ключ мусить бути в розкладі зараз або 5 хв тому
+  const dutyStillOn = (key) => {
+    const tz = config.dutyTz || 'Europe/Berlin'
+    const now = clock.now()
+    return dutyKeysAt(config.duty, new Date(now), tz).includes(key) || dutyKeysAt(config.duty, new Date(now - 300000), tz).includes(key)
+  }
+
+  function pickDuty() {
+    for (const key of night?.keys || []) {
+      if (!dutyStillOn(key)) {
+        night.dutyWhy = 'shift_over'
+        continue
+      }
+      // ключ із VG_DUTY як записано («0500000002», «907») — до вигляду VG_MANAGERS, інакше лінію менеджера не впізнати
+      const lead = resolveLead({ ds: { snapshotKey: partyKey(key) || key }, config, managers })
+      if (!lead?.uri || !lead?.group) {
+        night.dutyWhy = 'bad_key'
+        continue
+      }
+      if (night.tried.includes(lead.key)) continue
+      if (staffBusy?.(lead.group)) {
+        night.dutyWhy = 'duty_on_call'
+        continue
+      }
+      try {
+        const c = dutyLimits?.dutyCheck?.(lead.key)
+        if (c && !c.ok) {
+          night.dutyWhy = c.why === 'busy' ? 'duty_busy' : `duty_${c.why}`
+          continue
+        }
+      } catch (e) {
+        err('limits', e?.message)
+      }
+      return { ...lead, rawKey: key } // rawKey — як у VG_DUTY (для перевірки «зміна ще діє»)
+    }
+    return null
+  }
+
+  function nightQueueDone() {
+    if (night.menu?.ok) night.aiWindow = true // «1» після меню — поки ШІ не заговорив
+    nightStartAi()
+  }
+
+  // ШІ в нічній гілці; ШІ недоступний (немає, запобіжник) — 83 / 83б і відбій
+  function nightStartAi({ failedDuty = false } = {}) {
+    if (done) return
+    if (legA.down || legA.gone) {
+      outcome = 'client_hangup'
+      return finish()
+    }
+    night.failedDuty = night.failedDuty || failedDuty
+    if (!aiReady() || breaker?.open) return nightAiDownSoon(breaker?.open ? 'breaker' : 'no_ai')
+    startAi('after_hours')
+  }
+
+  // ШІ недоступний або впав, не сказавши ні слова, одразу після меню: ще MENU_LATE_MS чекаємо «1», потім 83 / 83б
+  // (меню й черговий не залежать від ШІ, 5.3)
+  function nightAiDownSoon(why) {
+    if (night.aiWindow && night.menu?.ok && !night.failedDuty && night.aiSpokeAt == null && !legA.down && !legA.gone) {
+      phase = 'night'
+      night.step = null
+      later('nightLate', MENU_LATE_MS, () => {
+        night.aiWindow = false
+        nightAiDown(why)
+      })
+      return
+    }
+    return nightAiDown(why)
+  }
+
+  function nightAiDown(why) {
+    const cb = !!pendingCb?.stored && !callbackRefused()
+    if (night) night.aiDown = why
+    say(`ИИ недоступен (${why}) — ${cb ? '«вам обов’язково передзвонять»' : '«зателефонуйте пізніше»'} и отбой`)
+    return notice(cb ? 'nightCallback' : 'nightNoCallback', cb ? 'ai_failed_callback' : 'ai_failed')
+  }
+
+  // DTMF клієнта (нога A) поза PIN: лише «1» і лише в нічній гілці
+  function onClientDigit(ev) {
+    const d = String(ev.digit ?? '').trim()
+    if (!night || d !== '1') return
+    if (phase === 'night') {
+      if (night.step === 'brandGreeting' || night.step === 'afterHoursOpen') {
+        if (!night.earlyOne) mark('nightEarlyOne')
+        night.earlyOne = true
+        return
+      }
+      if ((night.step === 'dutyMenu' || night.step === 'dutyMenuShort') && night.menu?.ok) {
+        cancel('nightStep')
+        night.step = null
+        mark('menuOne')
+        send({ cmd: 'stop', call: A })
+        return startDutyWarn()
+      }
+      if (!night.step && night.aiWindow && night.menu?.ok && tm.nightLate != null) {
+        cancel('nightLate') // ШІ недоступний, меню щойно скінчилось
+        mark('menuOneLate')
+        return startDutyWarn()
+      }
+      return
+    }
+    if (phase === 'dutyWarn' && (night.warn === 'confirm' || night.warn === 'wait')) return dutyAgreed('dtmf')
+    if (phase === 'ai' && night.aiWindow && night.menu?.ok && (night.aiSpokeAt == null || clock.now() - night.aiSpokeAt <= MENU_DIGIT_GRACE_MS)) {
+      // «1» одразу після меню, поки ШІ лише підключається: сесію закриваємо (запізнілий onEnd ігнорується — aiS уже null)
+      night.aiWindow = false
+      const sess = aiS
+      aiS = null
+      if (aiInfo) aiInfo.state = 'done'
+      if (sess && !sess.ended) sess.stop('menu_digit')
+      if (holdOn) holdOn = false
+      mark('menuOneLate')
+      send({ cmd: 'stop', call: A })
+      return startDutyWarn()
+    }
+  }
+
+  function startDutyWarn() {
+    phase = 'dutyWarn'
+    night.warn = 'warn'
+    night.aiWindow = false
+    mark('dutyWarn')
+    const f = prompt('dutyWarn')
+    if (!f) return dutyWarnFailed('no prompt')
+    send({ cmd: 'play', call: A, file: f, loop: false, tag: 'dutyWarn' })
+    say('клиент нажал «1» — предупреждение, жду второе «1»')
+    later('dutyWarn', PROMPT_MAX_MS, () => dutyWarnFailed('no play_done'))
+  }
+
+  function onDutyWarnPlayed() {
+    if (phase !== 'dutyWarn' || night.warn !== 'warn') return
+    cancel('dutyWarn')
+    night.warnPlayed = true
+    night.warn = 'confirm'
+    mark('dutyWarnDone')
+    const f = prompt('dutyConfirm')
+    if (!f) return dutyConfirmWait()
+    send({ cmd: 'play', call: A, file: f, loop: false, tag: 'dutyConfirm' })
+    later('dutyWarn', PROMPT_MAX_MS, dutyConfirmWait)
+  }
+
+  function dutyConfirmWait() {
+    if (phase !== 'dutyWarn' || night.warn !== 'confirm') return
+    cancel('dutyWarn')
+    night.warn = 'wait'
+    later('dutyWarn', Math.max(0, Number(config.dutyPressSec ?? 10) || 0) * 1000, () => {
+      mark('dutyNoPress')
+      say('второго «1» нет — отвечает ИИ')
+      nightStartAi()
+    })
+  }
+
+  // 18а не прозвучало повністю — черговому не дзвонимо (попередження обов'язкове), далі ШІ
+  function dutyWarnFailed(why) {
+    if (phase !== 'dutyWarn') return
+    cancel('dutyWarn')
+    night.warn = null
+    err('night', `warn ${why}`)
+    nightStartAi()
+  }
+
+  // Друга «1»: спроба (ліміт), перезвін — невідкладний, вибір чергового. Немає вільного — 87 (+86б) і ШІ
+  function dutyAgreed(how) {
+    cancel('dutyWarn')
+    night.warn = null
+    night.agreed = how
+    mark('dutyAgreed')
+    try {
+      dutyLimits?.noteAttempt?.(phone || number)
+    } catch (e) {
+      err('limits', e?.message)
+    }
+    markUrgent()
+    const lead = pickDuty()
+    if (!lead) {
+      night.failed = 'unavailable'
+      say(`второе «1», но дежурный недоступен (${night.dutyWhy || 'нет'}) — «не можемо з’єднати» и ИИ`)
+      return nightNotes(['dutyUnavailable', ...(pendingCb?.stored ? ['markedUrgent'] : [])], () => nightStartAi({ failedDuty: true }))
+    }
+    night.lead = lead
+    say('второе «1» — соединяю с дежурным')
+    phase = 'dutyConn'
+    night.conn = 'phrase'
+    // 85 просить «опишіть після сигналу» — лише коли запис справді буде; без запису — свій варіант, немає — без фрази
+    const f = dutyRecOn() ? prompt('dutyConnecting') : prompt('dutyConnectingNoRec')
+    if (!f) return onDutyConnPlayed()
+    send({ cmd: 'play', call: A, file: f, loop: false, tag: 'dutyConn' })
+    later('dutyConn', PROMPT_MAX_MS, onDutyConnPlayed)
+  }
+
+  function markUrgent() {
+    afterHoursUrgent = true
+    if (pendingCb?.stored && pendingCb.id) {
+      try {
+        callbacks?.updatePending?.(pendingCb.id, { afterHoursUrgent: true })
+      } catch (e) {
+        err('callbacks', e?.message)
+      }
+    }
+    if (pendingCb) pendingCb.afterHoursUrgent = true
+  }
+
+  const dutyRecOn = () => Number(config.dutyRecordSec) > 0 && config.recordSupported !== false && !!dutyRecordPath
+
+  function onDutyConnPlayed() {
+    if (phase !== 'dutyConn' || night.conn !== 'phrase') return
+    cancel('dutyConn')
+    night.conn = 'beep'
+    if (dutyRecOn() && config.beepFile) {
+      send({ cmd: 'play', call: A, file: config.beepFile, loop: false, tag: 'dutyBeep' })
+      later('dutyConn', VM_BEEP_MAX_MS, dutyRecordStart)
+      return
+    }
+    dutyRecordStart()
+  }
+
+  // Після сигналу: набір чергового й одночасно запис слів клієнта (тиша з нашого боку); після запису — гудки
+  function dutyRecordStart() {
+    if (phase !== 'dutyConn' || night.conn !== 'beep') return
+    cancel('dutyConn')
+    night.conn = 'done'
+    // поки грали 85 і сигнал, чергового міг узяти інший дзвінок (або скінчилась зміна): інший вільний або 87
+    if (!night.lead || staffBusy?.(night.lead.group) || !dutyStillOn(night.lead.rawKey)) {
+      night.lead = pickDuty()
+      if (!night.lead) {
+        night.failed = 'unavailable'
+        say(`дежурный стал недоступен (${night.dutyWhy || 'занят'}) — «не можемо з’єднати» и ИИ`)
+        return nightNotes(['dutyUnavailable', ...(pendingCb?.stored ? ['markedUrgent'] : [])], () => nightStartAi({ failedDuty: true }))
+      }
+    }
+    night.recP = new Promise((resolve) => { night.recResolve = resolve })
+    let file = null
+    if (dutyRecOn()) {
+      try {
+        file = dutyRecordPath({ gcid, number: phone || number || null })
+      } catch (e) {
+        err('duty_rec', e?.message)
+      }
+    }
+    dutyDial()
+    if (file && !legA.down && !legA.gone) {
+      night.rec = { state: 'rec', file, sec: null, text: null, stop: null }
+      send({ cmd: 'record', call: A, file })
+      mark('dutyRec')
+      later('dutyRec', Math.max(1, Number(config.dutyRecordSec) || 8) * 1000, () => dutyRecStop('max'))
+      return
+    }
+    night.recResolve()
+    startHold()
+  }
+
+  function dutyRecStop(why) {
+    if (!night?.rec || night.rec.state !== 'rec') return
+    cancel('dutyRec')
+    night.rec.state = 'stopping'
+    night.rec.stop = why
+    if (!legA.down && !legA.gone) send({ cmd: 'record_stop', call: A })
+    later('dutyRecDone', VM_DONE_WAIT_MS, () => onDutyRecDone(null))
+  }
+
+  function onDutyRecDone(ev) {
+    if (!night?.rec || (night.rec.state !== 'rec' && night.rec.state !== 'stopping')) return
+    cancel('dutyRec')
+    cancel('dutyRecDone')
+    if (night.rec.state === 'rec') night.rec.stop = legA.down ? 'client_hangup' : 'engine'
+    night.rec.state = 'done'
+    night.rec.sec = ev && Number.isFinite(Number(ev.sec)) ? Number(ev.sec) : null
+    if (ev?.missing) night.rec.missing = true
+    mark('dutyRecDone')
+    night.recResolve?.()
+    if (dutyRound && !legA.down && ['dialing', 'card', 'confirm'].includes(phase)) startHold() // гудки — після запису
+  }
+
+  // Набір чергового (той самий шлях, що менеджеру: повтори, картка, «1», REFER). Ліміт гудків — від першого набору.
+  // voice — клієнт погодився голосом (ШІ): без запису 8 с, картка з сутью від ШІ, гудки одразу; не взяв — знову ШІ
+  function dutyDial({ voice = false } = {}) {
+    if (!voice) dutyRound = true
+    const lead = night.lead
+    night.tried.push(lead.key)
+    setTarget({ uri: lead.uri, key: lead.key, group: lead.group, timeoutSec: Number(config.dutyRingSec ?? 25) || 25 })
+    try {
+      dutyLimits?.noteDutyCall?.(lead.key)
+    } catch (e) {
+      err('limits', e?.message)
+    }
+    target = 'manager'
+    phase = 'dialing'
+    stageAt = null
+    legB = null
+    cardStarted = false
+    cardPlaying = false
+    xferAccepted = false
+    xferWaits = 0
+    confirm = null
+    delete confirms.manager
+    retriesBefore += retries.manager
+    retries.manager = 0
+    cardP = voice ? prepareAiCard() : prepareDutyCard()
+    if (night.dialAt == null) {
+      night.dialAt = clock.now()
+      mark('dutyDial')
+    }
+    // межа гудків клієнту — від першого набору; наступному черговому (після «2» чи відбою першого) — лише залишок
+    const capLeft = Math.max(1, Number(config.dutyMaxWaitSec ?? 60) || 60) * 1000 - (clock.now() - night.dialAt)
+    later('dutyCap', Math.max(1000, capLeft), onDutyCap)
+    if (voice) startHold()
+    dial()
+  }
+
+  // Межа гудків клієнту після 85: ще дзвонимо — «не відповідає»; черговий уже взяв і слухає картку — чекаємо його «1»
+  function onDutyCap() {
+    if ((!dutyRound && !night?.voiceDuty) || phase !== 'dialing') return
+    say(`дежурный не ответил за ${config.dutyMaxWaitSec ?? 60} с`)
+    stageFailed('manager_duty_cap')
+  }
+
+  // Картка черговому: «Звернення в неробочий час. Клієнт каже: …» (розшифровка 8 с, якщо встигла) + звична картка без номера
+  function prepareDutyCard() {
+    return (async () => {
+      await infoP
+      const recWait = night.rec || night.conn === 'done' ? Math.max(1, Number(config.dutyRecordSec) || 8) * 1000 + VM_DONE_WAIT_MS : 0
+      if (recWait) await Promise.race([night.recP, wait(recWait)])
+      let heard = null
+      if (stt && night.rec?.state === 'done' && night.rec.file && !night.rec.missing && (night.rec.sec == null || night.rec.sec >= 1)) {
+        try {
+          heard = await Promise.race([Promise.resolve().then(() => stt(night.rec.file)), wait(DUTY_STT_WAIT_MS).then(() => null)])
+        } catch (e) {
+          err('stt', e?.message)
+        }
+        heard = hidePhones(String(heard ?? '')).replace(/\s+/g, ' ').trim().slice(0, 200) || null
+        night.rec.text = heard ? true : null // у журнал — лише «була розшифровка», без тексту
+        if (heard && pendingCb?.stored && pendingCb.id && !aiInfo?.note) {
+          // для ранкового зведення — суть зі слів клієнта (питання ШІ, якщо буде, її замінить)
+          try { callbacks?.updatePending?.(pendingCb.id, { note: withPrevNote({ question: heard, topic: 'other', urgent: true }) }) } catch (e) { err('callbacks', e?.message) }
+        }
+      }
+      const q = aiInfo?.note?.question
+      const head = heard ? `Звернення в неробочий час. Клієнт каже: ${heard}.` : q ? `Звернення в неробочий час: ${q}.` : 'Звернення в неробочий час: клієнт натиснув один.'
+      const text = hidePhones(`${head} ${cardText || ''}`).replace(/\s+/g, ' ').trim().slice(0, 320)
+      if (!tts || done) return null
+      try {
+        const r = await tts(text)
+        mark('ttsDone')
+        return r && r.file ? r : null
+      } catch (e) {
+        err('tts', e?.message)
+        return null
+      }
+    })()
+  }
+
+  // Черговий не взяв / «2» / без «1» / вичерпано гудки: наступний черговий (якщо є і ще є час), інакше 86 (+86б) і ШІ
+  function dutyFailed(why) {
+    const next = nextDuty(why)
+    if (next) {
+      night.lead = next
+      say(`дежурный не ответил (${why}) — звоню следующему`)
+      return dutyDial() // запис слів клієнта (якщо ще йде) не зупиняємо — він піде в картку наступному
+    }
+    if (night?.rec?.state === 'rec') dutyRecStop('failed')
+    dutyRound = false
+    cancel('dutyCap')
+    holdOn = false
+    if (!legA.down && !legA.gone) send({ cmd: 'stop', call: A })
+    night.failed = why
+    mark('dutyFailed')
+    say(`дежурный не ответил (${why}) — «оператор не відповідає»${pendingCb?.stored ? ', перезвон невідкладний' : ''}`)
+    nightNotes(['dutyFailed', ...(pendingCb?.stored ? ['markedUrgent'] : [])], () => nightStartAi({ failedDuty: true }))
+  }
+
+  // Кілька записаних фраз поспіль на A (86 + 86б, 87 + 86б), потім then()
+  function nightNotes(names, then) {
+    phase = 'nightNote'
+    night.notes = { queue: names.filter((n) => prompt(n)), then, step: null }
+    nightNoteNext()
+  }
+
+  function nightNoteNext() {
+    if (phase !== 'nightNote' || !night?.notes || legA.down || legA.gone) return
+    cancel('nightNote')
+    const name = night.notes.queue.shift()
+    if (!name) {
+      const then = night.notes.then
+      night.notes = null
+      return then()
+    }
+    night.notes.step = name
+    send({ cmd: 'play', call: A, file: prompt(name), loop: false, tag: 'nightNote' })
+    mark(name === 'markedUrgent' ? 'nightMarked' : 'nightNote')
+    later('nightNote', PROMPT_MAX_MS, nightNoteNext)
+  }
+
+  // Що ШІ може запропонувати голосом (розділи 7 і 8 записки): 'offer' — оператора, якщо клієнт сам каже, що питання не може
+  // зачекати; 'danger' — ліміт номера вичерпано, але черговий вільний: лише явна небезпека, про яку каже клієнт (ліміт номера
+  // тоді не діє); null — не можна (чергового немає / зайнятий / вичерпав ліміт, з'єднання вже пробували в цьому дзвінку).
+  // Прихований та іноземний номер — спільний кошик ліміту «hidden» (dutylimits.mjs).
+  function aiDutyMode() {
+    if (!night || night.failed || night.voiceDuty) return null
+    if (!pickDuty()) return null
+    let c = null
+    try {
+      c = dutyLimits?.numberCheck?.(phone || number)
+    } catch (e) {
+      err('limits', e?.message)
+    }
+    return c && !c.ok ? 'danger' : 'offer'
+  }
+  // Що ШІ знає про ніч: що клієнт уже почув, чи можна запропонувати оператора, чому ні (none — за розкладом чергового немає)
+  const nightForAi = () => ({ opened: true, menuPlayed: !!night.menuPlayed, failedDuty: !!night.failedDuty, numberKind: night.numberKind, dutyOffer: aiDutyMode(), dutyState: night.keys.length ? 'unavailable' : 'none', ...(night.prevNote?.question ? { prevQuestion: night.prevNote.question } : {}) })
+  // Повторний дзвінок не стирає питання (5.3): нове питання — разом із попереднім, «невідкладне» не знімається
+  const withPrevNote = (note) => {
+    const prev = night?.prevNote
+    if (!prev?.question || !note) return note
+    const q = String(note.question || '')
+    return { ...note, question: q.includes(prev.question) ? q : `${q} (раніше: ${prev.question})`.slice(0, AI_NOTE_MAX + 200), urgent: !!note.urgent || !!prev.urgent }
+  }
+
+  // Наступний черговий у межах dutyMaxWaitSec (від першого набору); межу вичерпано або більше нікого — null
+  function nextDuty(why) {
+    const left = night.dialAt != null ? Math.max(1, Number(config.dutyMaxWaitSec ?? 60) || 60) * 1000 - (clock.now() - night.dialAt) : 0
+    return left > 5000 && why !== 'manager_duty_cap' && !legA.down ? pickDuty() : null
+  }
+
+  // transfer_to_manager у неробочий час: клієнт сказав, що питання не може зачекати, і погодився («так» на AI-DUTY-OFFER).
+  // Спроба рахується в ліміт номера; немає кому з'єднати — звернення невідкладне, ШІ каже AI-DUTY-UNAVAILABLE / AI-NO-DUTY.
+  function aiDutyTool(args) {
+    // клієнт перебив «З’єдную вас…», агент скасував перехід і модель кличе інструмент знову: згоду вже дано, спробу
+    // пораховано — ще раз «так», без нового обліку (рецензія 2026-12-02, R2)
+    if (night.voiceDuty && night.lead && !aiInfo.transfers && !night.failed) return { ok: true }
+    const mode = aiDutyMode()
+    const max = Math.max(0, Number(config.aiTransferMax ?? 1) || 0)
+    const topic = NOTE_TOPICS.includes(args?.topic) ? args.topic : aiInfo.note?.topic || 'other'
+    const reasonText = String(args?.reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || null
+    if (!mode || aiInfo.transfers + (aiInfo.joins || 0) >= max || (mode === 'danger' && topic !== 'safety')) {
+      markUrgent()
+      const text = nightCannotText({ dutyState: night.keys.length ? 'unavailable' : 'none', callbackStored: !!pendingCb?.stored && !callbackRefused(), promise: promiseWordsNow() })
+      say(`ИИ просит дежурного, но соединить нельзя (${!mode ? night.dutyWhy || 'дежурного нет' : mode === 'danger' ? 'лимит номера' : 'попытка уже была'}) — обращение невідкладне`)
+      return { ok: false, reason: !mode ? 'duty_unavailable' : mode === 'danger' ? 'limit' : 'used', note: `З'єднати з оператором зараз не можна. Скажи: «${speakable(text)}» Потім запиши питання (save_question_for_manager, urgent true).` }
+    }
+    try {
+      dutyLimits?.noteAttempt?.(phone || number)
+    } catch (e) {
+      err('limits', e?.message)
+    }
+    markUrgent()
+    night.voiceDuty = true
+    night.agreed = 'voice'
+    night.lead = pickDuty()
+    aiInfo.transferReason = reasonText
+    if (aiInfo.note) aiInfo.note = { ...aiInfo.note, urgent: true }
+    else if (reasonText && pendingCb?.stored && pendingCb.id) {
+      // для ранкового зведення — суть, якщо ШІ ще не записав питання (save_question_for_manager її замінить)
+      try { callbacks?.updatePending?.(pendingCb.id, { note: withPrevNote({ question: reasonText, topic, urgent: true }) }) } catch (e) { err('callbacks', e?.message) }
+    }
+    mark('aiDuty')
+    say(`ИИ: клиент говорит, что вопрос не может подождать${mode === 'danger' ? ' (явная опасность, лимит номера не действует)' : ''}, и согласился — звоню дежурному`)
+    return { ok: true }
+  }
+
+  // Клієнт поклав у нічній гілці до набору чергового: перезвін уже стоїть (для +380), підсумок — client_hangup
+  function nightClientGone() {
+    night.hungUp = phase === 'night' ? night.step || 'wait' : phase
+    for (const k of ['nightStep', 'nightLate', 'dutyWarn', 'dutyConn', 'nightNote']) cancel(k)
+    outcome = 'client_hangup'
+    say(`клиент положил трубку (${night.hungUp})${pendingCb?.stored ? ' — перезвон утром сохранён' : ''}`)
+    finish()
+  }
+
+  // Клієнт поклав, поки черговий слухав картку чи питання «1/2»: черговому «Клієнт поклав слухавку.», відбій
+  function dutyClientGone() {
+    for (const k of STAGE_TIMERS) cancel(k)
+    phase = 'dutyGone'
+    if (cardPlaying || confirm?.state === 'prompt') send({ cmd: 'stop', call: legB.call })
+    cardPlaying = false
+    send({ cmd: 'play', call: legB.call, file: prompt('mgrJoinGone'), loop: false, tag: 'dutyGone' })
+    later('dutyGone', PROMPT_MAX_MS, dutyGoneDone)
+    say('клиент положил трубку — дежурному «Клієнт поклав слухавку.»')
+  }
+
+  function dutyGoneDone() {
+    if (phase !== 'dutyGone') return
+    cancel('dutyGone')
+    if (bAlive()) hangup(legB.call)
+    finish()
+  }
+
+  // Записана фраза нічної гілки не зіграла (помилка рушія): далі як дограна; 18а — без чергового (dutyWarnFailed)
+  function nightPlayFailed() {
+    if (!night) return false
+    if (phase === 'night' && night.step) onNightPlayed(true)
+    else if (phase === 'dutyWarn' && night.warn === 'warn') dutyWarnFailed('play error')
+    else if (phase === 'dutyWarn' && night.warn === 'confirm') dutyConfirmWait()
+    else if (phase === 'dutyConn' && night.conn === 'phrase') onDutyConnPlayed()
+    else if (phase === 'dutyConn' && night.conn === 'beep') dutyRecordStart()
+    else if (phase === 'nightNote' && night.notes) nightNoteNext()
+    else return false
+    return true
+  }
+
+  // Рушій не почав запис 8 с: черговому дзвонимо далі, картка — без слів клієнта
+  function dutyRecFailed(msg) {
+    cancel('dutyRec')
+    night.rec.state = 'done'
+    night.rec.failed = true
+    night.rec.file = null
+    err('duty_rec', msg || 'record failed')
+    night.recResolve?.()
+    if (dutyRound && !legA.down && ['dialing', 'card', 'confirm'].includes(phase)) startHold()
+  }
+
+  // Журнал нічної гілки — без текстів і номерів: що грало, що натиснули, кому дзвонили (ключ — маскою, якщо це номер)
+  const nightJournal = () => ({
+    menu: night.menu ? { ok: night.menu.ok, why: night.menu.why, short: night.short, played: night.menuPlayed } : null,
+    earlyOne: night.earlyOne,
+    warnPlayed: night.warnPlayed,
+    agreed: night.agreed,
+    duty: night.tried.map((k) => (isInternalKey(k) ? k : maskNumber(k))),
+    dialMs: night.dialAt != null ? night.dialAt - t0 : null,
+    failed: night.failed,
+    rec: night.rec ? { sec: night.rec.sec, stop: night.rec.stop, text: !!night.rec.text, ...(night.rec.failed ? { failed: true } : {}), ...(night.rec.file ? { file: night.rec.file } : {}) } : null,
+    numberKind: night.numberKind,
+    ...(night.aiDown ? { aiDown: night.aiDown } : {}),
+    ...(night.hungUp ? { hungUp: night.hungUp } : {}),
+  })
+
   // ---------- проміжна фраза без відбою (16 перед ШІ) ----------
 
   function prelude(name, then) {
@@ -988,9 +1644,12 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         return true
       }
     }
+    // У неробочий час зі своїм меню 901 набирає лише невідкладних, із загального списку всіх груп, і ніколи — «останнього
+    // клієнта» (розділ 9.6 записки): інакше черговий розбудив би клієнта, з яким говорили вдень
+    const nightCb = !!config.afterHoursMenu && nightNow()
     const pick = (skip) => {
       try {
-        return callbacks ? callbacks.pickTarget(callerGroup, { skip }) : null
+        return callbacks ? callbacks.pickTarget(nightCb ? null : callerGroup, { skip, ...(nightCb ? { urgentOnly: true, noLast: true } : {}) }) : null
       } catch (e) {
         err('callbacks', e?.message)
         return null
@@ -1019,7 +1678,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       return
     }
     cbWaitNumber = null
-    cb = { managerKey: callerManager, source: t?.source ?? null, id: t?.id ?? null, number: t?.number ?? null, gcid: t?.gcid ?? null, serviceRequestId: t?.serviceRequestId ?? null, ownerUid: t?.ownerUid ?? null, removed: false, attempts: t?.attempts ?? null, dropped: false, waitedMs: cbWaitFrom != null ? clock.now() - cbWaitFrom : null }
+    cb = { managerKey: callerManager, ...(nightCb ? { global: true } : {}), source: t?.source ?? null, id: t?.id ?? null, number: t?.number ?? null, gcid: t?.gcid ?? null, serviceRequestId: t?.serviceRequestId ?? null, ownerUid: t?.ownerUid ?? null, removed: false, attempts: t?.attempts ?? null, dropped: false, waitedMs: cbWaitFrom != null ? clock.now() - cbWaitFrom : null }
     serviceRequestId = cb.serviceRequestId
     const uri = t ? clientDialUri(t.number, config.clientUriTemplate, config.sipServer) : null
     if (!uri) {
@@ -1041,7 +1700,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       // клієнт зайнятий на шлюзі (дослуховує фразу / говорить із ШІ) — спроба не рахується, передзвін лишається
       if (reason === 'client_on_line') return notice('cbNoAnswer', 'callback_no_answer')
       if (reason === 'client_with_ai') return notice('cbClientBusy', 'callback_no_answer')
-      return notice('cbNone', 'callback_none')
+      return notice(nightCb && reason === 'no_target' && prompt('cbNoneNight') ? 'cbNoneNight' : 'cbNone', 'callback_none')
     }
     targets.client.uri = uri
     cbDialNumber = t.number
@@ -1244,6 +1903,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     cancel('ring')
     cancel('stageCap')
     cancel('dial')
+    cancel('dutyCap')
     markT('answered')
     say(W().answered)
     rememberLastClient()
@@ -1258,6 +1918,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // немає). Заявку, якщо пошук ще йде, допишемо, коли він закінчиться.
   function rememberLastClient() {
     if (callback || !callbacks || !phone) return
+    if (dutyRound || night?.voiceDuty) return // черговий — не «останній клієнт» його номера (і номер не в журнал)
     const key = target === 'manager' ? mgrKey : managerKeyOf(targets[target].uri, managers)
     if (!key) return
     const save = () => {
@@ -1278,7 +1939,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     cardStarted = true
     markT('ready')
     const waited = new Promise((resolve) => {
-      later('tts', config.ttsWaitMs, () => { err('tts', 'wait timeout'); resolve(null) })
+      const ms = dutyRound ? (Math.max(1, Number(config.dutyRecordSec) || 8) + 8) * 1000 : config.ttsWaitMs
+      later('tts', ms, () => { err('tts', 'wait timeout'); resolve(null) })
       cardP.then((r) => { cancel('tts'); resolve(r) })
     })
     const leg = legB
@@ -1351,12 +2013,13 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   function confirmWait() {
     if (phase !== 'confirm' || !confirm || confirm.state !== 'prompt') return
     confirm.state = 'wait'
-    later('confirm', Math.max(0, Number(config.confirmTimeoutSec) || 0) * 1000, onConfirmTimeout)
+    const sec = dutyRound || night?.voiceDuty ? Number(config.dutyConfirmSec ?? 7) : Number(config.confirmTimeoutSec)
+    later('confirm', Math.max(0, sec || 0) * 1000, onConfirmTimeout)
   }
 
   function onConfirmTimeout() {
     if (phase !== 'confirm') return
-    const repeats = Math.max(0, Number(config.confirmRepeats ?? 1) || 0)
+    const repeats = dutyRound || night?.voiceDuty ? 0 : Math.max(0, Number(config.confirmRepeats ?? 1) || 0)
     if (confirm.plays <= repeats) return confirmPlay()
     say(`${W().name} не нажал «${config.confirmDigit ?? '1'}» — как не ответил`)
     stageFailed(`${target}_no_confirm`)
@@ -1416,6 +2079,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     cancel('cardCap')
     cancel('afterCard')
     cancel('confirm')
+    if (night?.rec?.state === 'rec') dutyRecStop('xfer') // запис 8 с не пише розмову з черговим
     // Типово REFER на нозі A з Replaces ноги B (перевірена на Binotel форма); на передзвоні з callbackReferOn 'client' —
     // навпаки, REFER на нозі клієнта з Replaces ноги менеджера: тоді в Refer-To URI менеджера, а не номер клієнта
     xferLeg = referOnClient ? legB.call : A
@@ -1493,6 +2157,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   }
 
   function bridgeOrRecover() {
+    if (night?.rec?.state === 'rec') dutyRecStop('bridge')
     if (!legA.down && bAlive()) {
       phase = 'bridged'
       outcome = won('bridged')
@@ -1532,8 +2197,16 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     // приєднаний менеджер — і його група (рішення: served() за об'єднанням груп); перезвін ведучому, якщо клієнта з'єднали з
     // оператором (обіцянку «вам передзвонять» виконано)
     const pendGroup = pendingCb?.stored && pendingCb.managerKey ? managerGroupOf(pendingCb.managerKey, managers) || [pendingCb.managerKey] : []
-    const keys = callback ? callerGroup : [...new Set([...mgrGroup, ...(legB?.join && join ? join.group : []), ...pendGroup])]
-    if (!n || !callbacks?.removePendingFor || !keys?.length) return
+    if (!callback && (dutyRound || night?.voiceDuty)) {
+      try {
+        dutyLimits?.noteConnection?.(n || number)
+        dutyLimits?.setDutyBusy?.(mgrKey)
+      } catch (e) {
+        err('limits', e?.message)
+      }
+    }
+    const keys = callback ? (cb?.global ? null : callerGroup) : [...new Set([...mgrGroup, ...(legB?.join && join ? join.group : []), ...pendGroup])]
+    if (!n || !callbacks?.removePendingFor || (keys !== null && !keys?.length)) return
     try {
       pendingRemoved = callbacks.removePendingFor(keys, n) || 0
       if (callback && cb) cb.removed = pendingRemoved > 0
@@ -1581,7 +2254,20 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
 
   // Менеджер не взяв / не з'єднались: далі за режимом (ШІ, «лінія зайнята», запасна, пошта)
   function noManager(why) {
+    if (target === 'manager' && dutyRound) return dutyFailed(why) // черговий після другої «1» не прийняв дзвінок
     if (target === 'manager' && dsRound) return dsFailed(why) // ведучий у режимі обговорення не прийняв дзвінок
+    if (target === 'manager' && aiRound > 0 && night?.voiceDuty) {
+      // черговий (голосовий шлях) не взяв: наступний черговий у межах dutyMaxWaitSec, інакше знову ШІ (AI-DUTY-FAILED)
+      const next = nextDuty(why)
+      if (next) {
+        night.lead = next
+        say(`дежурный не ответил (${why}) — звоню следующему`)
+        return dutyDial({ voice: true })
+      }
+      cancel('dutyCap')
+      night.failed = why
+      mark('dutyFailed')
+    }
     if (target === 'manager' && aiRound > 0) return aiTransferFailed(why) // ШІ передав клієнта, а менеджер не взяв
     if (target === 'manager' && aiDownRound && callbackRefused()) {
       // ШІ не піднявся, набір після 82 не вдався, а клієнт раніше відмовився від передзвону: «передзвонить» було б
@@ -1610,11 +2296,14 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
 
   function savePending({ missed = false, note = null } = {}) {
     const until = phone ? callbackUntil() : null // уночі — щонайменше до 18:00 наступного робочого дня (обіцянка «у робочий час»)
-    pendingCb = { managerKey: mgrKey, stored: false, id: null, ...(afterHoursUrgent ? { afterHoursUrgent: true } : {}), ...(missed ? { missed: true } : {}), ...(until ? { until: new Date(until).toISOString() } : {}) }
+    // нічне меню: перезвін — у загальну групу (її вранці передзвонює оператор), навіть якщо зараз ціль — черговий
+    const cbKey = night ? opKey : mgrKey
+    pendingCb = { managerKey: cbKey, stored: false, id: null, ...(afterHoursUrgent ? { afterHoursUrgent: true } : {}), ...(missed ? { missed: true } : {}), ...(until ? { until: new Date(until).toISOString() } : {}) }
     if (!phone) { pendingCb.why = 'no_number'; return } // внутрішній / без номера — передзвонювати нікуди
     if (!callbacks) { pendingCb.why = 'no_store'; return }
     try {
-      const e = callbacks.addPending({ managerKey: mgrKey, clientNumber: phone, gcid, serviceRequestId, card: cardText, missed, note, until, afterHoursUrgent, ownerUid: ownerUidForTarget(mgrKey), ts: clock.now() })
+      const promised = config.afterHoursMenu ? promiseMs() : null
+      const e = callbacks.addPending({ managerKey: cbKey, clientNumber: phone, gcid, serviceRequestId, card: cardText, missed, note: note && night ? withPrevNote(note) : note, until: Math.max(Number(until) || 0, Number(promised) || 0) || until, afterHoursUrgent, ownerUid: ownerUidForTarget(cbKey), ...(promised ? { promisedBy: promised } : {}), ts: clock.now() })
       pendingCb.stored = true
       pendingCb.id = e?.id ?? null
       mark('callbackStored')
@@ -1712,7 +2401,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   function startAi(why, { variant = null } = {}) {
     phase = 'ai'
     const kind = AI_KINDS.includes(why) ? why : 'busy'
-    aiInfo = { kind, why, state: 'wait', sessionKind: kind, note: null, transfers: 0, joins: 0, sessions: [], endReason: null, failed: false, error: null, transferReason: null, variant }
+    // попередня сесія цього ж дзвінка (нічне меню: «1», поки ШІ підключався) лишається в журналі разом із питанням
+    aiInfo = { kind, why, state: 'wait', sessionKind: kind, note: aiInfo?.note ?? null, transfers: 0, joins: 0, sessions: aiInfo?.sessions || [], endReason: null, failed: false, error: null, transferReason: null, variant }
     if (kind === 'after_hours' || kind === 'discussion_after_hours') reason = 'after_hours'
     if (kind === 'discussion_unavailable') reason = `ds_${route?.why || 'unavailable'}`
     mark('ai')
@@ -1747,8 +2437,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     (k === 'discussion_unavailable' && (Number(config.dsAiTransfer) > 0 || config.dsExceptionTransfer !== false))
   const urgentLead = () => config.afterHoursUrgentTo ? resolveLead({ ds: { snapshotKey: config.afterHoursUrgentTo }, config, managers }) : null
   const aiUrgentOnly = () => nightNow() && !!urgentLead()?.uri && !!urgentLead()?.group
-  const aiTransferAllowed = () => (aiUrgentOnly() || aiKindTransfers(aiInfo?.sessionKind)) &&
-    aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && !!config.managerUri && (!aiAfterHours() || aiUrgentOnly()) && (!v2 || noticeOk())
+  // Неробочий час зі своїм меню: лише черговий за aiDutyMode (розділ 7 записки), не частіше за aiTransferMax
+  const aiTransferAllowed = () => (night
+    ? !!aiDutyMode() && aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && (!v2 || noticeOk())
+    : (aiUrgentOnly() || aiKindTransfers(aiInfo?.sessionKind)) &&
+      aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && !!config.managerUri && (!aiAfterHours() || aiUrgentOnly()) && (!v2 || noticeOk()))
   // В19: у discussion_unavailable без VG_DS_AI_TRANSFER — з'єднати лише у винятках
   const aiExceptionsOnly = () => aiInfo?.sessionKind === 'discussion_unavailable' && !(Number(config.dsAiTransfer) > 0)
 
@@ -1776,7 +2469,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         callbackStored: !!pendingCb?.stored,
         // неробочий час: повний варіант першої фрази, нічні правила (і в старому режимі)
         afterHours: nightNow(),
-        urgentOnly: aiUrgentOnly(),
+        urgentOnly: night ? false : aiUrgentOnly(),
         needsTerms: category === 'openRequest' && lookupRes?.termsAccepted === false,
         resendAllowed: !!config.aiResendUrl && !!resendLink && category === 'openRequest',
         announced: intro === 'done' || (aiInfo.sessions || []).some((x) => x.spoke),
@@ -1786,6 +2479,9 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         // VG_GREETING=brand — перша фраза «Вас вітає компанія Runferry!» без розкриття ШІ й запису, інструкції без «клієнт уже
         // почув про запис» і з правилом чесної відповіді (aiprompt.mjs); типово ключа немає — усе як було
         ...(brandGreeting ? { greeting: 'brand' } : {}),
+        // неробочий час зі своїм меню: що клієнт уже почув (79, 84а, меню, 86/87), чи можна запропонувати оператора, строк
+        // передзвону словами (лише з VG_CALLBACK_PROMISE_EXACT=1)
+        ...(night ? { night: nightForAi(), promise: promiseWordsNow() } : {}),
         // повторна сесія: чому не з'єднали — dial (ніхто не взяв) чи join (менеджер, що передзвонив, поклав до з'єднання:
         // «з'єднати не вдалося» й «пропущений дзвінок» були б неправдою)
         ...(kind === 'transfer_failed' ? { failedBy: aiInfo.failedBy || 'dial' } : {}),
@@ -1795,6 +2491,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
           if (rec) rec.spoke = true
           // перший звук ШІ клієнту (мс від вхідного, лише перший раз): answer → aiSpoke — скільки клієнт чекав у тиші
           mark('aiSpoke')
+          if (night && night.aiSpokeAt == null) night.aiSpokeAt = clock.now() // «1» після меню — лише до цієї миті (+0,3 с)
           if (holdOn && phase === 'ai' && aiS === sess) {
             holdOn = false
             send({ cmd: 'stop', call: A })
@@ -1832,6 +2529,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       case 'save_question_for_manager':
         return aiSaveQuestion(args)
       case 'transfer_to_manager':
+        if (night) return aiDutyTool(args)
         if (!aiTransferAllowed()) {
           return { ok: false, reason: aiInfo.sessionKind === 'after_hours' || aiInfo.sessionKind === 'discussion_after_hours' ? 'after_hours' : 'not_available', note: "З'єднати з людиною зараз не можна. Запропонуй записати питання — вам передзвонять." }
         }
@@ -1874,10 +2572,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     const question = stripVoiceTags(args?.question).replace(/\s+/g, ' ').trim().slice(0, AI_NOTE_MAX)
     if (!question) return { ok: false, error: 'empty_question', note: "Спершу з'ясуй суть питання." }
     const note = { question, topic: NOTE_TOPICS.includes(args?.topic) ? args.topic : 'other', urgent: afterHoursUrgent || args?.urgent === true, callback: args?.callback !== false }
+    if (night && note.urgent && !afterHoursUrgent) markUrgent() // уночі «не може зачекати» без оператора — невідкладне
     aiInfo.note = note
     mark('aiNote')
     if (!phone) return { ok: true, saved: false, note: 'Номер не визначився, передзвонити не вийде. Скажи, що питання записано і менеджер його побачить.' }
-    const stored = { question: note.question, topic: note.topic, urgent: note.urgent }
+    const stored = withPrevNote({ question: note.question, topic: note.topic, urgent: note.urgent })
     try {
       if (!note.callback) {
         // Воля клієнта: знімаємо і перезвін цього дзвінка, і той, що лишився з попереднього в цій групі (callbacks.json)
@@ -1958,6 +2657,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     aiS = null
     if (sess && !sess.ended) sess.stop('failed')
     if (v2) breaker?.fail(why)
+    // Неробочий час зі своїм меню: 83 «Вам обов’язково передзвонять…» (перезвін стоїть) або 83б і відбій
+    if (night && !legA.down && !legA.gone) return nightAiDownSoon(why)
     // Обговорення: ведучий щойно не прийняв, після 16 ШІ не піднявся — 17 («вам передзвонять», перезвін уже стоїть) і відбій
     if (aiInfo.kind === 'discussion_failed' && !legA.down && !legA.gone) {
       say(`ИИ недоступен (${why}) после «не вдалося» — ${pendingCb?.stored ? '«вам передзвонять» и ' : ''}отбой`)
@@ -2063,8 +2764,21 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     reason = null
     aiS = null
     aiRound++
+    if (night?.voiceDuty && night.lead) {
+      // неробочий час: клієнт голосом погодився — черговий (25 с, межа гудків dutyMaxWaitSec, «1» без повтору)
+      dsRound = false
+      mark('aiTransfer')
+      if (staffBusy?.(night.lead.group) || !dutyStillOn(night.lead.rawKey)) night.lead = pickDuty()
+      if (!night.lead) {
+        night.failed = 'unavailable'
+        say(`ИИ просит дежурного, но он уже занят (${night.dutyWhy || 'другой звонок'}) — снова ИИ`)
+        return aiTransferFailed('duty_unavailable')
+      }
+      say('ИИ: вопрос не может подождать — звоню дежурному')
+      return dutyDial({ voice: true })
+    }
     // ШІ з'єднує з оператором (загальна група VG_MANAGER, AI-CONNECTING) — і з гілок обговорення теж
-    if (afterHoursUrgent) setTarget({ ...urgentLead(), timeoutSec: config.managerTimeoutSec })
+    if (afterHoursUrgent && urgentLead()) setTarget({ ...urgentLead(), timeoutSec: config.managerTimeoutSec })
     else setOperator()
     dsRound = false
     target = 'manager'
@@ -2087,7 +2801,10 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   function prepareAiCard() {
     const q = aiInfo?.note?.question
     const extra = q ? `Питання клієнта: ${q}` : aiInfo?.transferReason ? `Клієнт просить менеджера: ${aiInfo.transferReason}` : "Клієнт просить з'єднати з менеджером."
-    const text = hidePhones(`${afterHoursUrgent ? 'Термінове звернення в неробочий час. ' : ''}${cardText || 'Дзвонить клієнт.'} ${extra}`).slice(0, 300)
+    // уночі (своє меню) — «Звернення в неробочий час: {суть}.» і звична картка (розділ 10.3); слово «термінове» не вживаємо
+    const text = night
+      ? hidePhones(`Звернення в неробочий час: ${q || aiInfo?.transferReason || 'клієнт каже, що питання не може зачекати'}. ${cardText || ''}`).replace(/\s+/g, ' ').trim().slice(0, 320)
+      : hidePhones(`${afterHoursUrgent ? 'Невідкладне звернення в неробочий час. ' : ''}${cardText || 'Дзвонить клієнт.'} ${extra}`).slice(0, 300)
     if (!tts) return Promise.resolve(null)
     return Promise.resolve().then(() => tts(text)).then((r) => (r && r.file ? r : null), (e) => {
       err('tts', e?.message)
@@ -2678,6 +3395,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       abandoned.add(pendingRef)
       pendingRef = null
     }
+    // черговий уже слухає картку чи питання «1/2» — скажемо йому, що клієнт поклав (розділ 10.3)
+    if (!callback && (dutyRound || night?.voiceDuty) && bAlive() && legReady(legB) && ['card', 'confirm', 'xferWait'].includes(before) && prompt('mgrJoinGone')) return dutyClientGone()
     if (bAlive()) hangup(legB.call)
     // busy: менеджеру вже дзвонили (у нього пропущений від шлюзу), а клієнт не дочекався — передзвін має дістатися
     // саме цьому клієнту, а не тому, хто чекає з ранку чи був «останнім» тиждень тому. ai — так само, поки ШІ ще не
@@ -2707,6 +3426,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       case 'confirm':
       case 'xferWait':
         return clientGone()
+      case 'night':
+      case 'dutyWarn':
+      case 'dutyConn':
+      case 'nightNote':
+        return nightClientGone()
       case 'prelude':
         // поклав під час фрази 16 — перезвін ведучому вже стоїть
         outcome = 'client_hangup'
@@ -2759,6 +3483,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         say('менеджер положил трубку до соединения')
         return joinManagerGone('join_hangup', { hung: true })
       case 'joinGone':
+      case 'dutyGone':
         return finish()
       case 'dialing':
         return dialFailed(code, 'hangup')
@@ -2794,6 +3519,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         }
         return
       case 'play':
+        if (ev.call === A && nightPlayFailed()) return
+        if (legB && ev.call === legB.call && phase === 'dutyGone') return dutyGoneDone()
         if (ev.call === A && dsPlay === 'playing') onDsPlayed() // фраза 13/14/15 не зіграла — далі як дограна
         else if (ev.call === A && phase === 'prelude' && pre?.state === 'playing') preDone()
         else if (ev.call === A && phase === 'route' && intro === 'playing') onIntroDone(true)
@@ -2812,7 +3539,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         else if (legB && ev.call === legB.call && cardPlaying) onCardDone()
         return
       case 'record':
-        if (ev.call === A && vm?.state === 'rec') vmFailed(null)
+        if (ev.call === A && night?.rec?.state === 'rec') dutyRecFailed(ev.msg)
+        else if (ev.call === A && vm?.state === 'rec') vmFailed(null)
         return
       case 'answer':
         // рушій не зміг відповісти менеджеру, що приєднується, — як поклав
@@ -2842,6 +3570,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
 
   // Нога A стала готова (CONFIRMED + медіа або grace): PIN, привітання, пошта чи остання фраза, що чекали
   const onAReady = () => {
+    maybeNight()
     maybeIntro()
     maybeDsPhrase()
     maybePre()
@@ -2900,7 +3629,14 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         }
         return
       case 'play_done':
-        if (isA && ev.tag === 'ds') onDsPlayed()
+        if (isA && ev.tag === 'night') onNightPlayed()
+        else if (isA && ev.tag === 'dutyWarn') onDutyWarnPlayed()
+        else if (isA && ev.tag === 'dutyConfirm') dutyConfirmWait()
+        else if (isA && ev.tag === 'dutyConn') onDutyConnPlayed()
+        else if (isA && ev.tag === 'dutyBeep') dutyRecordStart()
+        else if (isA && ev.tag === 'nightNote') nightNoteNext()
+        else if (isB && ev.tag === 'dutyGone') dutyGoneDone()
+        else if (isA && ev.tag === 'ds') onDsPlayed()
         else if (isA && phase === 'prelude' && pre && ev.tag === pre.name) preDone()
         else if (isA && ev.tag === 'intro') onIntroDone()
         else if (isA && ev.tag === 'aiDown') onAiDownPlayed()
@@ -2919,9 +3655,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       case 'dtmf':
         if (isB) onDtmf(ev)
         else if (isA && phase === 'pin') onPinDigit(String(ev.digit ?? '').trim())
+        else if (isA) onClientDigit(ev) // нічне меню: лише «1» і лише у своїх вікнах
         return
       case 'record_done':
-        if (isA) onRecordDone(ev)
+        if (isA && (night?.rec?.state === 'rec' || night?.rec?.state === 'stopping')) onDutyRecDone(ev)
+        else if (isA) onRecordDone(ev)
         return
       case 'audio':
         // Рушій закрив потік звуку A, бо нога розірвалась. Рушій шле це за 'state DISCONNECTED' (по stdout порядок
@@ -2998,7 +3736,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       // busy: відкладений передзвін; передзвін: кому й звідки (номер клієнта — за правилами маски)
       callback: callback
         ? { managerKey: cb?.managerKey ?? callerManager, source: cb?.source ?? null, client: cb?.number ? clientShown(cb.number) : null, gcid: cb?.gcid ?? null, serviceRequestId: cb?.serviceRequestId ?? null, pendingId: cb?.id ?? null, removed: !!cb?.removed, attempts: cb?.attempts ?? null, dropped: !!cb?.dropped, waitedMs: cb?.waitedMs ?? null, referOn: referOnClient ? 'client' : 'manager' }
-        : pendingCb,
+        : night && pendingCb?.managerKey && !isInternalKey(pendingCb.managerKey) ? { ...pendingCb, managerKey: maskNumber(pendingCb.managerKey) } : pendingCb,
       pendingRemoved, // клієнта з'єднано — стільки його відкладених передзвонів знято
       pin: pin ? pin.result || 'unfinished' : null, // зовнішній менеджер: ok | wrong | timeout (цифр немає)
       lastClientFor,
@@ -3049,6 +3787,9 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       // VG_GREETING=brand — лише коли режим справді діяв у дзвінку (фаза route або сесія ШІ): без 80 і без оголошення про запис
       ...(brandGreeting && !callback && (v2 || aiInfo) ? { greeting: 'brand' } : {}),
       ...(join ? { join: joinInfo() } : {}),
+      // неробочий час зі своїм меню (VG_AFTER_HOURS_MENU): меню, цифри, черговий, запис 8 с — без текстів і номерів
+      ...(night ? { night: nightJournal() } : {}),
+      ...(callback && cb?.global ? { nightCallback: true } : {}),
       // обговорення (лише з VG_DS_SOURCE): вид, джерело, вік, ключ ведучого (мобільний — маскою), фраза, підсумок, події
       ...(dsOn && route ? { ds: { ...(dsJournal(ds, ds?.lead, clock.now(), ds ? null : dsWhy) || {}), ...(dsPhrase ? { phrase: dsPhrase } : {}), ...(dsResult ? { result: dsResult } : {}), ...(dsServed ? { served: true } : {}), ...(routeSent.length ? { events: [...routeSent] } : {}) } } : {}),
     }
@@ -3084,6 +3825,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     get engagedGroup() {
       if (done) return null
       if (callback) return callerGroup
+      // нічне меню: чергового вже вибрано (85 і сигнал, або ШІ каже «З’єдную…»), але ще не набрано — він зайнятий цим дзвінком
+      if (night?.lead && !night.failed && (phase === 'dutyConn' || (phase === 'ai' && night.voiceDuty && !aiInfo?.transfers))) return night.lead.group
       if (legB?.join && join) return join.result === 'manager_gone' ? null : join.group
       return ['dialing', 'card', 'confirm', 'xferWait', 'transferring', 'bridged', 'connected'].includes(phase) && target === 'manager' ? mgrGroup : null
     },
@@ -3095,7 +3838,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
 // ---------- диспетчер: події рушія → потрібний сценарій ----------
 // Вхідний створює сценарій; 'dialing' прив'язує ногу B за ref; решта — за номером виклику (error без call — за ref).
 // Подію для ще невідомого виклику тримаємо недовго: рушій міг повідомити стан B раніше за 'dialing'.
-export function createDispatcher({ config, send, clock, lookup = null, buildCard, tts = null, voicemailPath = null, callbacks = null, ai = null, log = () => {}, onDone = () => {}, staffState = null, appCalls = null, routeEvent = null, resendLink = null }) {
+export function createDispatcher({ config, send, clock, lookup = null, buildCard, tts = null, voicemailPath = null, callbacks = null, ai = null, log = () => {}, onDone = () => {}, staffState = null, appCalls = null, routeEvent = null, resendLink = null, dutyLimits = null, stt = null, dutyRecordPath = null }) {
   const byCall = new Map()
   const byRef = new Map()
   const active = new Set()
@@ -3205,6 +3948,9 @@ export function createDispatcher({ config, send, clock, lookup = null, buildCard
       appCalls,
       routeEvent,
       resendLink,
+      dutyLimits,
+      stt,
+      dutyRecordPath,
       log,
       rejectReason: active.size >= limit ? 'busy' : null,
       breaker,

@@ -179,7 +179,8 @@ const textOf = (key) => (key === 'busyLegacy' ? BUSY_LEGACY : AI_TEXTS[key])
 // варіант; category — openRequest уночі дає AI-AFTER-HOURS-REQUEST; note — чи записане питання; failedBy — для
 // transfer_failed: dial (з'єднати не вдалося) | join (менеджер, що передзвонив, поклав до з'єднання); greeting —
 // VG_GREETING: disclose (типово, як нижче) | brand (brandFirstMessage).
-export function firstMessageFor({ kind = 'busy', variant = 'nodata', intro = false, note = null, v2 = false, failedBy = 'dial', afterHours = false, category = null, needsTerms = false, announced = false, callbackStored = null, greeting = 'disclose' } = {}) {
+export function firstMessageFor({ kind = 'busy', variant = 'nodata', intro = false, note = null, v2 = false, failedBy = 'dial', afterHours = false, category = null, needsTerms = false, announced = false, callbackStored = null, greeting = 'disclose', night = null, promise = null } = {}) {
+  if (night?.opened) return nightFirstMessage({ kind, category, callbackStored, night, promise })
   if (greeting === 'brand') return brandFirstMessage({ kind, variant, note, v2, failedBy, afterHours, category, needsTerms, announced, callbackStored })
   const size = sizeOf(afterHours)
   if (kind !== 'first' && callbackStored === false) return speakable(`${intro || announced ? AI_TEXTS.firstNodata[size] : `${AI_TEXTS.fallbackGreeting[size]} ‖ ${AI_SELF.plain}`} ‖ ${needsTerms ? `${TERMS_REQUIRED} ‖ ` : ''}${CALLBACK_SAVE_FAILED}`)
@@ -237,7 +238,7 @@ export const TOOL_DEFS = [
       properties: {
         question: { type: 'string', description: 'Суть питання українською, 1–3 речення, своїми словами. Без номерів карток, паролів і кодів.' },
         topic: { type: 'string', enum: ['repair', 'purchase', 'warranty', 'delivery', 'complaint', 'safety', 'other'], description: 'Тема' },
-        urgent: { type: 'boolean', description: 'Термінове: небезпека, претензія, гарантія, клієнт дуже засмучений' },
+        urgent: { type: 'boolean', description: 'Невідкладне: питання не може зачекати до робочого часу, небезпека, претензія, гарантія, клієнт дуже засмучений. Слово «термінове» клієнтові не кажи — так називається платна послуга' },
         callback: { type: 'boolean', description: 'Клієнт хоче, щоб йому передзвонили. false — лише якщо клієнт прямо сказав, що передзвонювати не треба' },
       },
       required: ['question', 'callback'],
@@ -287,7 +288,7 @@ const isDs = (kind) => kind === 'discussion_failed' || kind === 'discussion_unav
 // майбутнє поле режиму платних консультацій (AI-REQUEST-PAGE-B); шлюз його поки не передає.
 function transferRuleV2({ kind, category, transferMode, exceptionsOnly, conduct, afterHours }) {
   if (exceptionsOnly) return `З'єднати з оператором (не з менеджером, який займається зверненням) — transfer_to_manager — лише якщо в клієнта претензія щодо якості, гарантійне питання або небезпечна ситуація (нагрівання чи займання акумулятора, травма). В інших випадках не з'єднуй — запиши питання. ${CONNECT_TAIL}`
-  if (kind !== 'first' && kind !== 'transfer_failed') return `З'єднати з оператором — transfer_to_manager. Лише якщо клієнт наполягає на розмові з людиною або питання термінове (претензія, гарантія, небезпечна ситуація). ${CONNECT_TAIL}`
+  if (kind !== 'first' && kind !== 'transfer_failed') return `З'єднати з оператором — transfer_to_manager. Лише якщо клієнт наполягає на розмові з людиною або питання невідкладне (претензія, гарантія, небезпечна ситуація). ${CONNECT_TAIL}`
   if (transferMode === 'always') return `Клієнт просить з'єднати з людиною — з'єднай з оператором одразу: transfer_to_manager. ${CONNECT_TAIL}`
   const pageText = speakable(AI_TEXTS[conduct === 'B' ? 'requestPageB' : 'requestPage'][sizeOf(afterHours)])
   const page = `один раз скажи: «${pageText}» Якщо після цього клієнт знову просить людину — з'єднай. З'єднуй одразу, без розповіді про сторінку, якщо ${EXCEPTIONS}`
@@ -320,7 +321,7 @@ function buildBaseInstructions({ kind = 'busy', hoursText = '', category = null,
     unknown: 'Цього номера немає в базі порталу (база знає ремонти й продажі лише з червня 2025 року, тож це може бути давній клієнт).',
   }[category] || 'Що відомо про номер — дізнаєшся інструментом get_request_status, якщо знадобиться.'
   const transfer = transferAllowed
-    ? `З'єднати з оператором — transfer_to_manager. Лише якщо клієнт наполягає на розмові з людиною або питання термінове (претензія, гарантія, небезпечна ситуація). ${CONNECT_TAIL}`
+    ? `З'єднати з оператором — transfer_to_manager. Лише якщо клієнт наполягає на розмові з людиною або питання невідкладне (претензія, гарантія, небезпечна ситуація). ${CONNECT_TAIL}`
     : NO_TRANSFER
   return [
     'Ти — віртуальний помічник сервісного центру Runferry, штучний інтелект. Runferry продає й ремонтує радіокеровані кораблики для прикормки (риболовля), а також пульти й ехолоти до них. Ти говориш із клієнтом по телефону.',
@@ -345,7 +346,7 @@ function buildBaseInstructions({ kind = 'busy', hoursText = '', category = null,
     '- Казати, що ти людина. Питають — ти віртуальний помічник Runferry, штучний інтелект.',
     '- Диктувати номери телефонів, питати номер картки, паролі чи коди з SMS.',
     '- Обіцяти передзвін, якщо питання не записано: спершу save_question_for_manager.',
-    'Небезпека (акумулятор гріється, дим, займання, травма): скажи вимкнути живлення й відійти; при загрозі пожежі чи травмі — телефонувати сто дванадцять. Потім запиши питання з позначкою термінове.',
+    'Небезпека (акумулятор гріється, дим, займання, травма): технічних порад не давай (рішення власника 2026-10-17); при загрозі пожежі чи травмі — телефонувати сто дванадцять. Потім запиши питання з позначкою невідкладне (urgent true); слово «термінове» клієнтові не кажи — так називається платна послуга.',
     '',
     recordingNote(greeting),
     kind === 'transfer_failed' ? 'Будь стислим: коли питання записане, попрощайся і заверши дзвінок.' : 'Розмова — кілька хвилин; коли питання вирішене або записане, попрощайся і заверши дзвінок.',
@@ -360,8 +361,8 @@ export function buildInstructions(options = {}) {
     text = text.replace(/З'єднати з людиною вночі не можна\./g, 'Уночі доступний лише черговий для небезпечної ситуації.')
       .replace(/Співробітники не на зв'язку, з'єднати з людиною не можна\./g, 'Уночі доступний лише черговий для небезпечної ситуації.')
       .replace(/^3\..*$/m, `3. Лише небезпечна ситуація — transfer_to_manager з topic safety. Спершу запиши суть через save_question_for_manager з urgent true, topic safety, callback true, потім скажи: «${URGENT_CONNECTING}» і виклич transfer_to_manager. Звичайна настійлива просьба, претензія чи гарантія не дають нічного переводу.`)
-      .replace(/^Небезпека.*$/m, 'Небезпека (акумулятор гріється, дим, займання, травма): технічних порад не давай; спробуй з’єднати з черговим за правилом вище. При загрозі пожежі чи травмі — телефонувати сто дванадцять. Якщо черговий не відповів, питання лишається терміновим і передзвін збережено.')
-    if (!options.transferAllowed) text = text.replace(/^3\..*$/m, '3. Черговий зараз недоступний або спробу вже використано. Повторно не з’єднуй; запиши термінове питання і збережи передзвін.')
+      .replace(/^Небезпека.*$/m, 'Небезпека (акумулятор гріється, дим, займання, травма): технічних порад не давай; спробуй з’єднати з черговим за правилом вище. При загрозі пожежі чи травмі — телефонувати сто дванадцять. Якщо черговий не відповів, питання лишається невідкладним і передзвін збережено.')
+    if (!options.transferAllowed) text = text.replace(/^3\..*$/m, '3. Черговий зараз недоступний або спробу вже використано. Повторно не з’єднуй; запиши невідкладне питання і збережи передзвін.')
   }
   if (exceptionsOnly) text += '\nДля transfer_to_manager обов’язково передай topic complaint, warranty або safety; topic other не дозволений.'
   if (needsTerms) {
@@ -372,6 +373,7 @@ export function buildInstructions(options = {}) {
     ? `\nЯкщо клієнт загубив посилання і просить надіслати знову — resend_request_link. Після ok скажи: «${LINK_ACCEPTED}» Доставку не обіцяй; при помилці — «${LINK_MANAGER}», запиши питання лише за згодою.`
     : `\nПовторно надіслати посилання сам ти не можеш. Якщо клієнт його загубив, скажи: «${LINK_MANAGER}», запиши питання лише за згодою.`
   text += '\nВиняток до заборони обіцяти строки: збережений передзвін — протягом восьми робочих годин; це робочі години за оголошеним графіком.'
+  if (options.night?.opened) text = applyNight(text, options)
   if (options.callbackStored === false) text += '\nПередзвін зараз НЕ збережено. Не обіцяй його, доки save_question_for_manager не поверне callback true. Якщо не вдалося — чесно скажи про помилку.'
   return text
 }
@@ -451,7 +453,7 @@ function buildInstructionsV2({ kind, hoursText, category, transferAllowed, statu
     '- Казати, що ти людина. Питають — ти віртуальний помічник Runferry, штучний інтелект.',
     '- Диктувати номери телефонів, питати номер картки, паролі чи коди з SMS.',
     '- Обіцяти передзвін, якщо питання не записано і передзвін не поставлено: спершу save_question_for_manager.',
-    'Небезпека (акумулятор гріється, дим, займання, травма): скажи вимкнути живлення й відійти; при загрозі пожежі чи травмі — телефонувати сто дванадцять. Потім запиши питання з позначкою термінове.',
+    'Небезпека (акумулятор гріється, дим, займання, травма): технічних порад не давай (рішення власника 2026-10-17); при загрозі пожежі чи травмі — телефонувати сто дванадцять. Потім запиши питання з позначкою невідкладне (urgent true); слово «термінове» клієнтові не кажи — так називається платна послуга.',
     '',
     recordingNote(greeting),
     kind === 'transfer_failed' ? 'Будь стислим: коли питання записане, попрощайся і заверши дзвінок.' : 'Розмова — кілька хвилин; коли питання вирішене або записане, попрощайся і заверши дзвінок.',
@@ -500,6 +502,73 @@ export function summaryText({ note = null, transferred = false, callbackStored =
     : callbackStored && note?.callback !== false
       ? 'Менеджер передзвонить.'
       : note?.callback === false ? 'Клієнт сказав, що передзвонювати не треба.' : 'Нічого.'
-  const next = transferred ? 'немає' : callbackStored && note?.callback !== false ? `Передзвонити клієнту${note?.urgent ? ' (термінове)' : ''}.` : 'немає'
+  const next = transferred ? 'немає' : callbackStored && note?.callback !== false ? `Передзвонити клієнту${note?.urgent ? ' (невідкладне)' : ''}.` : 'немає'
   return `Суть: ${gist}\nДомовилися: ${agreed}\nДалі: ${next}`
+}
+
+// ---------- неробочий час зі своїм меню (записка runferry-briefs/telephony/after-hours-menu-2026-12-02.md) ----------
+// Шлюз уже зіграв записані 79 «Вас вітає компанія Runferry!» і 84а «…зараз неробочий час, і наших фахівців немає на місці»
+// (а з черговим — і меню 84), тож ШІ не вітається й не повторює про неробочий час. Тексти — розділ 10.2 записки (затверджено
+// 2026-12-02); у режимі brand ШІ себе ШІ не називає, на пряме питання — чесно (HONEST_AI_RULE). Обіцянка передзвону —
+// «найближчого робочого дня» або словами з календаря (promise: «у понеділок до дванадцятої»), коли працює зведення.
+export const NIGHT_TEXTS = {
+  ask: 'Розкажіть, будь ласка, з яким питанням ви телефонуєте.',
+  request: 'Бачу, що за вашим номером є відкрита заявка.',
+  afterDuty: 'Розкажіть, будь ласка, у чому ваше питання, — я все докладно запишу.',
+  hidden: 'Ваш номер не визначився, тож передзвонити ми не зможемо, але я запишу ваше питання для менеджера.',
+  foreign: 'Передзвонити на закордонний номер ми, на жаль, не зможемо, але я запишу ваше питання для менеджера.',
+  dutyOffer: 'У неробочий час ми з’єднуємо з оператором лише тоді, коли питання не може зачекати. ‖ З’єднати вас?',
+  dutyConnecting: 'З’єдную вас з оператором. ‖ Залишайтеся, будь ласка, на лінії.',
+  dutyFailed: 'На жаль, оператор зараз не відповідає.',
+  dutyUnavailable: 'На жаль, зараз я не можу з’єднати вас з оператором.',
+  noDuty: 'На жаль, зараз оператора на зв’язку немає.',
+  boatSafety: 'Будь ласка, не заходьте у воду за корабликом.',
+  noCallback: 'Передзвонити вам ми не зможемо — зателефонуйте, будь ласка, пізніше.',
+}
+export const nightPromise = (promise) => `Вам передзвонять ${promise || 'найближчого робочого дня'}.`
+const markedUrgent = (promise) => `Ваше звернення позначено як невідкладне — вам передзвонять ${promise || 'найближчого робочого дня'}.`
+// «З'єднати не можна» (AI-NO-DUTY / AI-DUTY-UNAVAILABLE, розділ 10.2): dutyState none — за розкладом чергового немає;
+// callbackStored false — передзвонити не зможемо (прихований / іноземний номер, клієнт відмовився)
+export const nightCannotText = ({ dutyState = 'unavailable', callbackStored = null, promise = null } = {}) => (dutyState === 'none'
+  ? `${NIGHT_TEXTS.noDuty} ‖ ${callbackStored === false ? NIGHT_TEXTS.noCallback : `Я позначу ваше звернення як невідкладне — вам передзвонять ${promise || 'найближчого робочого дня'}.`}`
+  : `${NIGHT_TEXTS.dutyUnavailable} ‖ ${callbackStored === false ? NIGHT_TEXTS.noCallback : markedUrgent(promise)}`)
+
+// Перша фраза ШІ в нічній гілці. kind transfer_failed — оператор не взяв дзвінок, який почав сам ШІ (голосом «так»).
+function nightFirstMessage({ kind, category, callbackStored, night, promise }) {
+  if (kind === 'transfer_failed') {
+    return speakable(`${NIGHT_TEXTS.dutyFailed} ‖ ${callbackStored === false ? NIGHT_TEXTS.noCallback : markedUrgent(promise)}`)
+  }
+  if (night.failedDuty) return speakable(NIGHT_TEXTS.afterDuty) // 86 / 87 + 86б уже прозвучали записом
+  const head = night.numberKind === 'hidden' ? `${NIGHT_TEXTS.hidden} ‖ ` : night.numberKind === 'foreign' ? `${NIGHT_TEXTS.foreign} ‖ ` : category === 'openRequest' ? `${NIGHT_TEXTS.request} ‖ ` : ''
+  return speakable(`${head}${NIGHT_TEXTS.ask}`)
+}
+
+// Нічні правила поверх звичайних інструкцій after_hours: хто що вже почув, коли пропонувати оператора, обіцянка, без порад і
+// без 112 (рішення власника 2026-12-02), без «термінове».
+function applyNight(text, options = {}) {
+  const { night = {}, promise = null, callbackStored = null, transferAllowed = false } = options
+  const heard = night.menuPlayed
+    ? 'Шлюз уже привітав клієнта, сказав, що зараз неробочий час і фахівців немає на місці, і запропонував натиснути «1», якщо питання не може зачекати. Не вітайся і не повторюй цього.'
+    : 'Шлюз уже привітав клієнта і сказав, що зараз неробочий час і фахівців немає на місці. Не вітайся і не повторюй цього.'
+  const after = night.failedDuty ? ' Клієнт щойно не дочекався оператора — шлюз сказав йому, що оператор не відповідає і звернення позначено як невідкладне. Запиши подробиці.' : ''
+  // dutyOffer: offer — оператор за правилом «не може зачекати»; danger — ліміт номера вичерпано, лише явна небезпека, про яку
+  // клієнт каже сам (сам про небезпеку не питаєш); інакше з'єднати не можна: dutyState none — за розкладом чергового немає
+  // (AI-NO-DUTY), unavailable — зайнятий або ліміт (AI-DUTY-UNAVAILABLE)
+  const cannot = nightCannotText({ dutyState: night.dutyState, callbackStored, promise })
+  const ask = `один раз скажи: «${speakable(NIGHT_TEXTS.dutyOffer)}» На явне «так» скажи: «${speakable(NIGHT_TEXTS.dutyConnecting)}» і виклич transfer_to_manager. Неясна відповідь — перепитай. Після transfer_to_manager end_call не викликай — з'єднає система; якщо оператор не відповість, розмова повернеться до тебе.`
+  const offer = !transferAllowed || !night.dutyOffer
+    ? `3. З'єднати з оператором зараз не можна. Якщо клієнт каже, що питання не може зачекати, скажи: «${speakable(cannot)}» і запиши питання з urgent true.`
+    : night.dutyOffer === 'danger'
+      ? `3. З цього номера вже з'єднували з оператором, тож зараз з'єднуємо лише тоді, коли клієнт сам каже про явну небезпеку (пожежа, травма). Сам про небезпеку не питай і не згадуй. Якщо клієнт про неї каже — ${ask} Для transfer_to_manager передай topic safety. Якщо клієнт каже, що питання не може зачекати, але небезпеки немає, скажи: «${speakable(cannot)}» і запиши питання з urgent true.`
+      : `3. Оператор (черговий) — transfer_to_manager. Лише якщо клієнт сам каже, що питання не може зачекати до робочого часу (наприклад, він зараз на риболовлі й потрібна порада). Тоді ${ask} Звичайне прохання поговорити з людиною — не привід: поясни, що зараз неробочий час, і запиши питання. Якщо transfer_to_manager поверне ok false — скажи те, що в його note, і запиши питання.`
+  // Повторна сесія після невдалого з'єднання з черговим (transfer_failed): рядок «Чому ти на лінії» вже каже, що з'єднати не
+  // вдалося, і яке питання записане — лишаємо його й лише додаємо нічне; перша сесія — нічний текст замість звичайного
+  const prev = night.prevQuestion ? ` Цей клієнт уже дзвонив раніше й питав: «${night.prevQuestion}». Не розпитуй з нуля: уточни, чи питання те саме, і запиши нове, якщо є.` : ''
+  const why = (line) => (options.kind === 'transfer_failed' ? `${line} Шлюз сказав клієнтові, що звернення позначено як невідкладне.${prev}` : `Чому ти на лінії: зараз неробочий час. ${heard}${after}${prev}`)
+  return text
+    .replace(/^Чому ти на лінії: .*$/m, (line) => why(line))
+    .replace(/^3\. .*$/m, offer)
+    .replace(/^Коли передзвін збережено, скажи: .*$/m, `Коли передзвін збережено, скажи: «${nightPromise(promise)}» Передзвонить хтось із колег — не кажи «я передам йому» чи «він передзвонить».`)
+    .replace(/^Небезпека.*$/m, `Технічних порад не давай і про екстрені служби не кажи. Якщо кораблик зараз на воді, можна сказати: «${NIGHT_TEXTS.boatSafety}» Слово «термінове» клієнтові не кажи — так називається платна послуга; кажи «невідкладне».`)
+    .replace(/^Виняток до заборони обіцяти строки:.*$/m, `Виняток до заборони обіцяти строки: збережений передзвін — «${nightPromise(promise)}»`)
 }

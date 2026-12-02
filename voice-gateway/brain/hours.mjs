@@ -144,3 +144,76 @@ export function callbackUntilMs(ranges, nowMs, timeZone = 'Europe/Kyiv', promise
   const end = promisedWorkHours || !inHours(ranges, new Date(nowMs), timeZone) ? nextWorkEndMs(ranges, nowMs, timeZone) : null
   return Math.max(eight || 0, end || 0) || null
 }
+
+// ---------- нерабочее время: дежурства и обещанный срок (записка after-hours-menu-2026-12-02, разделы 3.4, 4.1) ----------
+
+// VG_DUTY «mon-fri 17:00-20:00=0500000002; sat-sun 10:00-20:00=0500000002,907» — часы в поясе дежурного (VG_DUTY_TZ,
+// у власника Europe/Berlin), після «=» — ключі з VG_MANAGERS по черзі. Кінець раніше за початок — зміна через північ
+// («fri 22:00-02:00» — п'ятниця 22:00 … субота 02:00). Помилка — Error (gateway.mjs покаже її й не ввімкне меню).
+export function parseDuty(spec) {
+  const out = []
+  for (const part of String(spec || '').split(';').map((x) => x.trim()).filter(Boolean)) {
+    const m = part.toLowerCase().match(/^([a-z]{3})(?:-([a-z]{3}))?\s+(\d{1,2}:\d{2})-(\d{1,2}:\d{2})\s*=\s*(.+)$/)
+    if (!m) throw new Error(`VG_DUTY: не разобрать «${part}» (нужно «mon-fri 17:00-20:00=0500000002»)`)
+    const a = DAYS.indexOf(m[1])
+    const b = m[2] ? DAYS.indexOf(m[2]) : a
+    const from = hm(m[3])
+    const to = hm(m[4])
+    const keys = m[5].split(',').map((x) => x.trim()).filter(Boolean)
+    if (a < 0 || b < 0 || from == null || to == null || from === to || from >= 1440 || !keys.length) throw new Error(`VG_DUTY: неверный промежуток «${part}»`)
+    const days = new Set()
+    for (let d = a; ; d = (d + 1) % 7) {
+      days.add(d)
+      if (d === b) break
+    }
+    out.push({ days, from, to: to === 0 ? 1440 : to, keys })
+  }
+  return out
+}
+
+// Ключі чергових на момент date (пояс дежурного): перший промежуток, що підходить; зміна через північ — і наступного дня
+// до її кінця. Немає — [].
+export function dutyKeysAt(slots, date = new Date(), timeZone = 'Europe/Berlin') {
+  if (!slots?.length) return []
+  const { day, min } = localParts(date, timeZone)
+  const prev = (day + 6) % 7
+  for (const s of slots) {
+    if (s.to > s.from) {
+      if (s.days.has(day) && min >= s.from && min < s.to) return s.keys
+    } else {
+      if (s.days.has(day) && min >= s.from) return s.keys
+      if (s.days.has(prev) && min < s.to) return s.keys
+    }
+  }
+  return []
+}
+
+// Обіцянка тим, хто дзвонив у неробочий час (рішення власника 2026-12-02): «до hour:00 найближчого робочого дня». Робочий
+// день, що ще не почався (дзвінок о 08:30), — сьогодні; уже почався й скінчився (дзвінок о 19:00) — наступний робочий.
+export function afterHoursPromiseMs(ranges, nowMs, hour = 12, timeZone = 'Europe/Kyiv') {
+  if (!ranges?.length || !Number.isFinite(nowMs)) return null
+  const today = zonedParts(nowMs, timeZone)
+  for (let i = 0; i <= 31; i++) {
+    const day = i === 0 ? today : shiftDate(today, i)
+    const starts = ranges.filter((r) => r.days.has(day.wd)).map((r) => r.from)
+    if (!starts.length) continue
+    if (i === 0 && zonedMs(day.y, day.mo, day.d, Math.min(...starts), timeZone) <= nowMs) continue
+    return zonedMs(day.y, day.mo, day.d, Math.round(hour * 60), timeZone)
+  }
+  return null
+}
+
+const HOUR_UK = { 8: 'восьмої', 9: 'дев’ятої', 10: 'десятої', 11: 'одинадцятої', 12: 'дванадцятої', 13: 'тринадцятої', 14: 'чотирнадцятої', 15: 'п’ятнадцятої', 16: 'шістнадцятої', 17: 'сімнадцятої', 18: 'вісімнадцятої', 19: 'дев’ятнадцятої', 20: 'двадцятої' }
+const WEEKDAY_ON = { mon: 'у понеділок', tue: 'у вівторок', wed: 'у середу', thu: 'у четвер', fri: 'у п’ятницю', sat: 'у суботу', sun: 'у неділю' }
+
+// Строк словами для ШІ: «сьогодні до дванадцятої», «завтра до дванадцятої», «у понеділок до дванадцятої». Не ціла година —
+// до наступної цілої; далі тижня або година без слова — null (тоді ШІ каже «найближчого робочого дня»).
+export function promiseWords(ms, nowMs, timeZone = 'Europe/Kyiv') {
+  if (!Number.isFinite(ms) || !Number.isFinite(nowMs) || ms <= nowMs) return null
+  const p = zonedParts(ms, timeZone)
+  const n = zonedParts(nowMs, timeZone)
+  const days = Math.round((Date.UTC(p.y, p.mo - 1, p.d) - Date.UTC(n.y, n.mo - 1, n.d)) / 86400000)
+  const hw = HOUR_UK[Math.ceil(p.min / 60)]
+  const day = days === 0 ? 'сьогодні' : days === 1 ? 'завтра' : days < 7 ? WEEKDAY_ON[DAYS[p.wd]] : null
+  return day && hw ? `${day} до ${hw}` : null
+}

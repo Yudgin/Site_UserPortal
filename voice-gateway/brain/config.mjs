@@ -4,11 +4,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveManagers, strictPhone, partyKey } from './callbacks.mjs'
-import { parseHours } from './hours.mjs'
+import { parseHours, parseDuty } from './hours.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const GATEWAY_DIR = path.resolve(HERE, '..') // voice-gateway/
 const PROMPTS = '/Users/yevhenyushchenko/Documents/GitHub/runferry-briefs/telephony/voice-prompts/wav-8k/mila'
+// Тека з записаними фразами (WAV 8 кГц, голос Mila): на Mac — runferry-briefs, на VPS — копія (VG_PROMPTS_DIR)
+export const promptsDirOf = (env = process.env) => (env.VG_PROMPTS_DIR ? path.resolve(env.VG_PROMPTS_DIR) : PROMPTS)
 
 const num = (v, def) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : def)
 const bool = (v, def) => (v == null || v === '' ? def : !/^(0|false|no|off)$/i.test(String(v).trim()))
@@ -40,6 +42,12 @@ export const PROMPT_ENV = {
   pin: 'VG_PIN_WAV',
   cbClientBusy: 'VG_CB_CLIENT_BUSY_WAV',
 }
+// Нічне меню (записка after-hours-menu-2026-12-02, розділ 10.3): фраза співробітнику, що в неробочий час передзвонює через 901,
+// а невідкладних немає. Внутрішня — синтез дозволено, лише з VG_AFTER_HOURS_MENU=1
+export const NIGHT_STAFF_TEXTS = {
+  cbNoneNight: 'У неробочий час передзвонюємо лише клієнтам із невідкладними зверненнями. Зараз таких немає.',
+}
+export const NIGHT_STAFF_ENV = { cbNoneNight: 'VG_CB_NONE_NIGHT_WAV' }
 // Режим «ШІ одразу» і приєднання менеджера, що передзвонив (записка runferry-briefs/telephony/
 // ai-first-discussion-join-2026-10-17.md, черги A і B). Фрази менеджеру — внутрішні: синтез дозволено, як у cb*. Окремий
 // словник, щоб без нових прапорців набір фраз (і їх синтез при старті) лишався рівно тим самим. Тексти — черновик сесії
@@ -114,6 +122,37 @@ export const AI_FIRST_PROMPT_ENV = {
 // Фрази гілки обговорення (13–17) — потрібні лише з VG_DS_SOURCE (синтез і перевірка WAV)
 export const DS_PROMPT_KEYS = ['dsTalked', 'dsTalkedShort', 'dsCalled', 'dsCalledShort', 'dsGeneral', 'dsGeneralShort', 'dsFailed', 'dsNoAi', 'dsNoAiShort']
 export const CLIENT_PROMPT_KEYS = Object.keys(CLIENT_TRIAL_TEXTS)
+
+// Неробочий час: своє меню «натисніть один» і черговий (записка runferry-briefs/telephony/after-hours-menu-2026-12-02.md).
+// Лише ЗАПИСАНІ фрази, затверджені власником 2026-12-02 (розділ 10.1; файли — voice-gateway/tools/make-prompts.mjs): синтезу
+// тут немає ніколи. Ключ → змінна свого WAV; немає змінної — файл із теки фраз (VG_PROMPTS_DIR).
+export const AFTER_HOURS_PROMPT_ENV = {
+  brandGreeting: 'VG_BRAND_GREETING_WAV', // 79 «Вас вітає компанія Runferry!»
+  afterHoursOpen: 'VG_AFTER_HOURS_WAV', // 84а «Ми раді, що ви нам зателефонували… фахівців немає на місці»
+  dutyMenu: 'VG_DUTY_MENU_WAV', // 84 меню «натисніть один»
+  dutyMenuShort: 'VG_DUTY_MENU_SHORT_WAV', // 84 короткий (повторний дзвінок)
+  dutyWarn: 'VG_DUTY_WARN_WAV', // 18а попередження (цифри не рахуються)
+  dutyConfirm: 'VG_DUTY_CONFIRM_WAV', // 18б «Щоб з’єднатися, натисніть один.»
+  dutyConnecting: 'VG_DUTY_CONNECTING_WAV', // 85 «З’єднуємо… коротко опишіть після сигналу ваше питання»
+  dutyConnectingNoRec: 'VG_DUTY_CONNECTING_NOREC_WAV', // 85 без запису (VG_DUTY_RECORD_SEC=0 або рушій без запису)
+  dutyFailed: 'VG_DUTY_FAILED_WAV', // 86 «оператор зараз не відповідає»
+  markedUrgent: 'VG_MARKED_URGENT_WAV', // 86б «позначили як невідкладне»
+  dutyUnavailable: 'VG_DUTY_UNAVAILABLE_WAV', // 87 «зараз не можемо з’єднати»
+  nightCallback: 'VG_NIGHT_CALLBACK_WAV', // 83 «Вам обов’язково передзвонять…»
+  nightNoCallback: 'VG_NIGHT_NOCB_WAV', // 83б «Будь ласка, зателефонуйте пізніше…»
+}
+export const AFTER_HOURS_PROMPT_FILES = {
+  brandGreeting: '79-brand-greeting.wav', afterHoursOpen: '84a-after-hours.wav', dutyMenu: '84-duty-menu.wav', dutyMenuShort: '84-duty-menu-short.wav',
+  dutyWarn: '18a-duty-warn.wav', dutyConfirm: '18b-duty-confirm.wav', dutyConnecting: '85-duty-connecting.wav', dutyConnectingNoRec: '85-duty-connecting-norec.wav', dutyFailed: '86-duty-failed.wav',
+  markedUrgent: '86b-marked-urgent.wav', dutyUnavailable: '87-duty-unavailable.wav', nightCallback: '83-ai-down.wav', nightNoCallback: '83b-ai-down-nocb.wav',
+}
+// Без цих фраз меню нічим не відкрити: немає хоч однієї — нічний режим вимкнено (gateway.mjs попереджає)
+export const AFTER_HOURS_REQUIRED = ['brandGreeting', 'afterHoursOpen', 'nightCallback', 'nightNoCallback']
+// Без цих — меню «1» не грає (лише привітання й ШІ)
+export const DUTY_REQUIRED = ['dutyMenu', 'dutyWarn', 'dutyConfirm', 'dutyConnecting', 'dutyFailed', 'dutyUnavailable']
+// Приймати всіх, а не лише тестові номери: test — лише VG_ALLOWED_CALLERS; night — усіх у неробочий час (удень — лише
+// тестові); all — усіх завжди (gateway.mjs вмикає, лише якщо всі потрібні записані фрази на місці)
+export const ANSWER_SCOPES = ['test', 'night', 'all']
 
 // Запобіжник ШІ (лише VG_ANSWER_MODE=ai): «сбоїв/за хвилин/вимкнено хвилин», типово 3/10/30 — 3 збої ШІ за 10 хв →
 // 30 хв шлюз працює по-старому (спершу менеджер). 0 / off — без запобіжника.
@@ -197,6 +236,15 @@ export const extUri = (v, server) => {
 }
 
 // Робочий час (для ШІ): помилку розбору не кидаємо — gateway.mjs покаже її й не стартує в режимі ai
+// Розклад чергувань (VG_DUTY): помилку розбору не кидаємо — gateway.mjs покаже її, і меню «1» не буде
+function dutyOf(spec) {
+  try {
+    return { duty: parseDuty(spec), dutyError: null }
+  } catch (e) {
+    return { duty: [], dutyError: e.message }
+  }
+}
+
 function hoursOf(spec) {
   try {
     return { workHours: parseHours(spec), workHoursError: null }
@@ -367,6 +415,32 @@ export function loadConfig(env = process.env) {
     // Початок розмови з ШІ (лише режими ai): disclose (типово) — 80 і розкриття ШІ в першій фразі, як і було; brand — без 80,
     // ШІ починає з «Вас вітає компанія Runferry!», блокування «до кінця 80» не діють. Інше значення — disclose (шлюз попередить)
     greetingMode: greeting === 'brand' ? 'brand' : 'disclose',
+    // Неробочий час: своє меню «натисніть один» і черговий (записка after-hours-menu-2026-12-02; типово вимкнено). Працює з
+    // VG_ANSWER_MODE=ai і VG_GREETING=brand: 79 + 84а, за наявності чергового — меню 84, «1» → 18а/18б → друга «1» → 85, запис
+    // до VG_DUTY_RECORD_SEC і набір чергового; без чергового — одразу ШІ.
+    // 1 — для всіх, кого шлюз бере; test — лише тестовим номерам (VG_ALLOWED_CALLERS), решта — як раніше
+    afterHoursMenu: String(env.VG_AFTER_HOURS_MENU || '').trim().toLowerCase() === 'test' ? 'test' : bool(env.VG_AFTER_HOURS_MENU, false),
+    answerScope: ANSWER_SCOPES.includes(String(env.VG_ANSWER_SCOPE || '').trim().toLowerCase()) ? String(env.VG_ANSWER_SCOPE).trim().toLowerCase() : 'test',
+    dutySpec: env.VG_DUTY || '',
+    ...dutyOf(env.VG_DUTY),
+    dutyTz: env.VG_DUTY_TZ || 'Europe/Berlin', // години чергувань — у поясі чергового (рабочі години — VG_TZ, Київ)
+    dutyRingSec: num(env.VG_DUTY_RING_SEC, 25), // скільки дзвонимо одному черговому (від першого гудка)
+    dutyMaxWaitSec: num(env.VG_DUTY_MAX_WAIT_SEC, 60), // гудки клієнту після 85 — не довше (далі 86)
+    dutyConfirmSec: num(env.VG_DUTY_CONFIRM_SEC, 7), // черговий: чекаємо «1» після питання (без повтору)
+    dutyBusyMin: num(env.VG_DUTY_BUSY_MIN, 10), // після з'єднання черговий «зайнятий» стільки хвилин
+    dutyRecordSec: num(env.VG_DUTY_RECORD_SEC, 8), // запис слів клієнта після сигналу (0 — без запису: 85 без прохання)
+    dutyPressSec: num(env.VG_DUTY_PRESS_SEC, 10), // скільки чекаємо другу «1» після 18б
+    dutyAttemptsHour: num(env.VG_DUTY_ATTEMPTS_HOUR, 2), // спроб з одного номера за годину
+    dutyConnect12h: num(env.VG_DUTY_CONNECT_12H, 1), // з'єднань одного номера за 12 год
+    dutyCalls12h: num(env.VG_DUTY_CALLS_12H, 6), // дзвінків одному черговому за 12 год
+    menuShortHours: num(env.VG_MENU_SHORT_HOURS, 12), // повторний дзвінок протягом стількох годин — короткий варіант меню
+    // Обіцянка тим, хто дзвонив у неробочий час (рішення власника 2026-12-02): «до 12:00 найближчого робочого дня». Точний
+    // час ШІ називає лише з VG_CALLBACK_PROMISE_EXACT=1 (коли працюють зведення й повідомлення); інакше — «найближчого робочого дня»
+    callbackPromiseHour: num(env.VG_CALLBACK_PROMISE_HOUR, 12),
+    callbackPromiseExact: bool(env.VG_CALLBACK_PROMISE_EXACT, false),
+    afterHoursPromptFiles: Object.fromEntries(Object.entries(AFTER_HOURS_PROMPT_ENV).map(([k, v]) => [k, env[v] || path.join(promptsDirOf(env), AFTER_HOURS_PROMPT_FILES[k])])),
+    // Привітання клієнта на передзвоні: 89 «Вітаємо! Вам передзвонює компанія Runferry…» (затверджено 2026-12-02), якщо файл є
+    cbGreetingDefault: path.join(promptsDirOf(env), '89-callback-greeting.wav'),
     greetingModeBad: !!greeting && !GREETING_MODES.includes(greeting),
     // Скільки чекати пошук клієнта після кінця вступу (без вступу — AI_INFO_WAIT_MS від відповіді); не встиг — «даних немає»
     routeDecideGraceMs: num(env.VG_ROUTE_DECIDE_GRACE_MS, 1000),
@@ -386,6 +460,8 @@ export function loadConfig(env = process.env) {
     joinOnCallback: bool(env.VG_JOIN_ON_CALLBACK, false),
     joinMode: String(env.VG_JOIN_MODE || '').trim().toLowerCase() === 'refer' ? 'refer' : 'bridge',
     joinPromptTexts: { ...JOIN_PROMPT_TEXTS },
+    nightStaffTexts: { ...NIGHT_STAFF_TEXTS },
+    nightStaffPromptFiles: Object.fromEntries(Object.entries(NIGHT_STAFF_ENV).map(([k, v]) => [k, env[v] || null])),
     clientTrialTexts: { ...CLIENT_TRIAL_TEXTS },
     aiFirstPromptFiles: Object.fromEntries(Object.entries(AI_FIRST_PROMPT_ENV).map(([k, v]) => [k, env[v] || null])),
     // Обговорення (черга B записки 2026-10-17, розд. 3, 6, 11; усе типово вимкнено). Звідки воно: off | test | calls |
@@ -451,6 +527,7 @@ export function loadConfig(env = process.env) {
       journal: num(env.VG_JOURNAL_DAYS, 90),
       voicemail: num(env.VG_VOICEMAIL_DAYS, 90),
       ai: num(env.VG_AI_DAYS, 90), // розшифровки розмов із ШІ
+      dutyRec: num(env.VG_DUTY_REC_DAYS, 30), // записи 8 с для чергового (нічне меню)
     },
   }
 }

@@ -69,7 +69,7 @@ test('стан заявки: закрита заявка — без номера
   assert.equal(r.requestNumber, null)
   assert.ok(!JSON.stringify(r).includes('Іван'))
   assert.equal(requestStatusFor(null, { lookupState: 'off' }).found, false)
-  assert.equal(summaryText({ note: { question: 'Де кораблик?', callback: true, urgent: true }, callbackStored: true }), 'Суть: Де кораблик?\nДомовилися: Менеджер передзвонить.\nДалі: Передзвонити клієнту (термінове).')
+  assert.equal(summaryText({ note: { question: 'Де кораблик?', callback: true, urgent: true }, callbackStored: true }), 'Суть: Де кораблик?\nДомовилися: Менеджер передзвонить.\nДалі: Передзвонити клієнту (невідкладне).')
   assert.equal(summaryText({ note: null, transferred: true }), "Суть: Питання не записано.\nДомовилися: З'єднано з менеджером.\nДалі: немає")
 })
 
