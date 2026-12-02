@@ -119,6 +119,15 @@ export function registerTelegramBot(app, deps) {
         return
       }
 
+      // Групи й канали — не клієнти: ІІ там не відповідає ніколи (раніше бот у групі відповідав як клієнту).
+      // Повідомлення груп іде лише журналу дзвінків (callFeed.js: прив'язка групи командою власника /callfeed,
+      // кандидати, міграція в супергрупу). channel_post і my_chat_member у allowed_updates вебхука зараз немає.
+      const groupMsg = update.channel_post || (update.message && update.message.chat && update.message.chat.type !== 'private' ? update.message : null)
+      if (groupMsg || update.my_chat_member) {
+        if (groupMsg && deps.onGroupMessage) await deps.onGroupMessage(groupMsg)
+        return
+      }
+
       const m = update.message
       if (!m || !m.chat) return
       const chatId = m.chat.id

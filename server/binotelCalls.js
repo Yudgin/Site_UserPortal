@@ -631,7 +631,8 @@ export function registerBinotelCalls(app, deps) {
     }
   })
 
-  return { reconcile, processOnce }
+  // binotel — та сама черга запитів до API (≥ 3,2 с між запитами), нею ж ходить журнал дзвінків у Telegram (callFeed.js).
+  return { reconcile, processOnce, binotel }
 }
 
 export default registerBinotelCalls

@@ -30,6 +30,7 @@ import { registerCalls } from './calls.js'
 import { registerFmcCalls } from './fmcCalls.js'
 import { registerBinotelCalls } from './binotelCalls.js'
 import { registerBinotelWebhook } from './binotelWebhook.js'
+import { registerCallFeed } from './callFeed.js'
 import { registerIncomingRefresh } from './incomingRefresh.js'
 import { registerOnecSync } from './onecSync.js'
 import { registerNpAccount } from './novaPoshtaAccount.js'
@@ -1238,7 +1239,11 @@ const MESSENGER_SYSTEM = MESSENGER_PREAMBLE + '\n' + CHAT_SYSTEM
 // Канальные отправители (заполняются транспортами) — для доставки ответа менеджера клиенту.
 const messengerSenders = {}
 const messengerDeps = { adminDb, anthropic, AI_MODEL, CHAT_SYSTEM: MESSENGER_SYSTEM, mergeConsecutiveMessages, buildUsage, senders: messengerSenders, inviteFor: inviteForSession }
-registerTelegramBot(app, messengerDeps)
+// Журнал дзвінків у закриту Telegram-групу сотрудників тим самим ботом (§41): початок — з приймача Binotel, підсумок —
+// POST /api/telegram/call-feed/tick (Cloud Scheduler щохвилини, x-admin-token). Групу прив'язує власник командою /callfeed;
+// повідомлення груп клієнтський бот віддає лише сюди (ІІ у групах не відповідає).
+const callFeed = registerCallFeed(app, { adminDb, siteUrl: SITE_URL })
+registerTelegramBot(app, { ...messengerDeps, onGroupMessage: callFeed.onGroupMessage })
 registerViberBot(app, messengerDeps)
 // Ответ менеджера из веб-инбокса → доставка в канал + возврат бота при упоминании.
 registerManagerReply(app, messengerDeps)
@@ -1297,14 +1302,15 @@ registerCalls(app, { adminDb })
 // резюме до заявки), запасна — Київстар FMC (KYIVSTAR_FMC_*). Обидві відповідають на той самий
 // POST /api/calls/originate, тому реєструємо лише одну: Binotel, якщо налаштована.
 if (process.env.BINOTEL_KEY && process.env.BINOTEL_SECRET) {
-  registerBinotelCalls(app, { adminDb, anthropic })
+  // Черга запитів до API Binotel — спільна з журналом дзвінків у Telegram (callFeed).
+  callFeed.setBinotel(registerBinotelCalls(app, { adminDb, anthropic }).binotel)
 } else {
   registerFmcCalls(app, { adminDb })
 }
 // Вебхуки АТС Binotel: POST /api/binotel/call-settings (apiCallSettings — сейчас через 1С-прокси, потом
 // напрямую). Ответ {customerData, routeData} по нашей базе; маршрутизацию переключает Firestore
 // system/binotelRouting. Токен BINOTEL_WEBHOOK_TOKEN (Secret Manager binotel-webhook-token).
-registerBinotelWebhook(app, { adminDb, siteUrl: SITE_URL })
+registerBinotelWebhook(app, { adminDb, siteUrl: SITE_URL, onCallSettings: callFeed.onCallSettings })
 // Статус вхідної посилки (клієнт → ми) для заявок, де кораблик ще не в нас: POST /api/service-requests/refresh-incoming
 // (x-admin-token, Cloud Scheduler раз на добу) — для фази «чекаємо кораблик» правила відкритої заявки.
 registerIncomingRefresh(app, { adminDb, npRequest })

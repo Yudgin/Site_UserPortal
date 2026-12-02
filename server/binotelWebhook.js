@@ -50,6 +50,9 @@
 // викликів ≤ FORWARD_MAX_INFLIGHT. Захист від петлі — FORWARD_LOOP_*. Перевірки curl-ом — із заголовком
 // X-Runferry-No-Forward: 1. Результат — у журналі: binotelEvents.forward {status, toggle, reason?, httpStatus, ms,
 // attempts, error, reply, at}.
+//
+// Журнал дзвінків у Telegram-групу (2026-12-02, callFeed.js, §41): після відповіді кличемо deps.onCallSettings з тим, що вже
+// знайшли (клієнт, рішення, id запису журналу) — повідомлення «дзвонить». Відповідь і маршрут від цього не залежать.
 import express from 'express'
 import { timingSafeEqual, createHash } from 'node:crypto'
 import { normPhone } from './phone.js'
@@ -988,6 +991,14 @@ export function registerBinotelWebhook(app, deps) {
     // .catch одразу: якщо обробник вийде з винятком раніше за await нижче, відхилення не стане необробленим (Node 20
     // на ньому завершує процес).
     const forwarding = fwdPlan?.body ? runForward(fwdPlan, journalRef, write, expireAt).catch((e) => console.error('binotel/forward:', e?.message || e)) : null
+    // Журнал дзвінків у Telegram-групу (callFeed.js): повідомлення «дзвонить» — після відповіді, паралельно з пересиланням;
+    // на відповідь АТС і маршрут не впливає, помилки ковтає сам. Перевірки curl-ом (X-Runferry-No-Forward) — не дзвінки.
+    const feeding = deps.onCallSettings && isCallSettings
+      ? Promise.resolve().then(() => deps.onCallSettings({
+        eventId: journalRef?.id || null, at, fields: f, phone, lookup, routing, decision: result.decision,
+        routeId: result.routeId || null, test: envOn(req.get('x-runferry-no-forward')),
+      })).catch((e) => console.error('binotel/call-feed:', e?.message || e))
+      : null
 
     // Дзеркало в callEvents — некритичне, після відповіді; лише для вхідних, на які ми відповіли по суті (інакше
     // дублювали б картки старого бота).
@@ -1002,6 +1013,7 @@ export function registerBinotelWebhook(app, deps) {
       }, { merge: true }).catch((e) => console.error('binotel/call-settings mirror:', e.message))
     }
     if (forwarding) await forwarding
+    if (feeding) await feeding
   }
 
   // Обгортка: будь-який виняток після авторизації → 200 {} (1С тоді відповідає по-старому), і ніколи не

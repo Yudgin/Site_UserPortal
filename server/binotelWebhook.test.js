@@ -1281,3 +1281,35 @@ test('binotel2 (ревʼю Node 20): синхронна відмова Firestore
     process.off('unhandledRejection', onUnhandled)
   }
 })
+
+test('журнал дзвінків у Telegram: onCallSettings після відповіді — з клієнтом і id запису журналу; curl-перевірка — test; збій не ламає відповідь', async () => {
+  const db = fakeDb({ routing: { scope: 'all', mode: 'route', routeId: 124749 }, requests: [SR({ clientPhone: '+380675499555' })] })
+  const seen = []
+  let answeredBeforeHook = null
+  const onCallSettings = async (ev) => {
+    answeredBeforeHook = db.writes.some((w) => w.coll === 'binotelEvents')
+    seen.push(ev)
+    throw new Error('Telegram недоступний') // ковтається, відповідь АТС уже пішла
+  }
+  await withServer(db, async (base) => {
+    const url = `${base}/api/binotel/call-settings`
+    const r1 = await fetch(url, { method: 'POST', body: FORM, headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-binotel-token': 'test-token', 'x-binotel-via': '1c' } })
+    assert.equal(r1.status, 200)
+    assert.deepEqual((await r1.json()).routeData, { type: 'route', id: 124749 })
+    const r2 = await fetch(url, { method: 'POST', body: FORM, headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-binotel-token': 'test-token', 'x-runferry-no-forward': '1' } })
+    assert.equal(r2.status, 200)
+    // не apiCallSettings — без виклику
+    await fetch(url, { method: 'POST', body: FORM.replace('apiCallSettings', 'apiCallCompleted'), headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-binotel-token': 'test-token' } })
+    await settle()
+  }, 'test-token', { onCallSettings })
+  assert.equal(seen.length, 2)
+  assert.equal(answeredBeforeHook, true)
+  const journal = db.writes.filter((w) => w.coll === 'binotelEvents')
+  assert.equal(seen[0].eventId, journal[0].id)
+  assert.equal(seen[0].phone, '+380675499555')
+  assert.equal(seen[0].fields.pbxNumber, '0443338049')
+  assert.equal(seen[0].routeId, 124749)
+  assert.equal(seen[0].lookup.requests[0].id, 'sr1')
+  assert.equal(seen[0].test, false)
+  assert.equal(seen[1].test, true)
+})
