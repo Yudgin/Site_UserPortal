@@ -324,6 +324,38 @@ VG_ENGINE_PATH=voice-gateway/engine/sip-engine-ai VG_NO_ANSWER_MODE=ai VG_MANAGE
 `busy` (шлюз пишет об этом при старте). Локально без ElevenLabs: `node voice-gateway/brain/fake-ai-server.mjs --port 5097
 --script <сценарий.json>` и `VG_AI_EL_URL=ws://127.0.0.1:5097/v1/convai/conversation?agent_id=test`.
 
+### База знаний ИИ (этап 0: зарядка)
+
+ИИ отвечает на вопросы о зарядке сам — по базе знаний агента ElevenLabs (документ в подсказке или поиск RAG), а не только
+записывает вопрос.
+Проект — `runferry-briefs/telephony/voice-topic-agents-2026-12-02.md`; база — голосовая версия статьи владельца
+`runferry-briefs/content/charger-support-knowledge-voice-2026-12-02.md` (текст базы в этот публичный репозиторий не
+кладём).
+
+```sh
+node voice-gateway/brain/ai-setup-elevenlabs.mjs --kb <файл.md>            # план: что загрузится
+node voice-gateway/brain/ai-setup-elevenlabs.mjs --apply --kb <файл.md>    # документ + индекс поиска + агент
+node voice-gateway/brain/ai-setup-elevenlabs.mjs --apply --kb off          # убрать базу у агента
+```
+
+- `--kb`: файл грузится текстом без HTML-комментариев. Новый вид файла — **новый** документ ElevenLabs (документы там
+  без версий: правка на месте сразу дошла бы до всех агентов); прежний `id` остаётся в `kbHistory` файла
+  `ai-elevenlabs.json` для отката. Без `--kb` следующий `--apply` базу не убирает (берёт сохранённую).
+- `--kb-mode prompt|auto` (по умолчанию `prompt`): `prompt` — документ целиком в подсказке на каждую реплику (база
+  небольшая; в режиме Realtime поиск строит запрос из черновика ответа и промахивается — замер 02.12), `auto` — поиск
+  RAG моделью `multilingual_e5_large_instruct`, до 8 фрагментов и 12 тыс. знаков на реплику. Режим меняется без нового
+  документа.
+- `VG_AI_KB=charging` — правила зарядки в подсказке на звонок (отвечать по базе, сначала безопасность, чисел не
+  выдумывать, коротко голосом). Без неё подсказка прежняя. Включать после того, как база подключена к агенту; откат —
+  в обратном порядке: сначала убрать `VG_AI_KB` и перезапустить шлюз, потом `--apply --kb off` (иначе правила велят
+  отвечать по базе, которой у агента уже нет).
+- Тестовая копия агента, чтобы не занимать места рабочего (у него предел одновременных разговоров):
+  `VG_DATA_DIR=<другая папка> VG_AI_EL_NAME=runferry-voice-gateway-test node voice-gateway/brain/ai-setup-elevenlabs.mjs --apply …`.
+- Замер голосом: `node voice-gateway/brain/voice-bench.mjs --agent-file <ai-elevenlabs.json> --questions q.json --out
+  r.json [--kb charging] [--repeat 3]` — та же подсказка, первая фраза и инструменты, что у шлюза днём; вопросы озвучиваются и идут в
+  реальном времени; в отчёте — ответы, инструменты, задержка, найденные фрагменты базы, цена. Разговоры тратят минуты
+  тарифа ElevenLabs.
+
 ### ИИ сразу, обсуждение и присоединение
 
 Очереди A–C записки `runferry-briefs/telephony/ai-first-discussion-join-2026-10-17.md`, с уточнениями разделов 11 и 12.

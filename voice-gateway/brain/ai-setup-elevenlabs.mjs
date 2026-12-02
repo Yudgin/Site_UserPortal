@@ -12,16 +12,27 @@
 // Прапорці: --llm <id> (типово VG_AI_EL_LLM або claude-sonnet-5-5), --retention-days N (30), --voice <id>,
 //   --realtime eleven_realtime_v1_max|eleven_realtime_v1_mini|off (типово VG_AI_EL_REALTIME, інакше — як збережено в
 //   ai-elevenlabs.json, інакше off): модель ElevenLabs «мова в мову» замість ланцюжка ASR → LLM → TTS (realtime_model).
+//   --kb <файл.md>|off (типово VG_AI_KB_FILE, інакше — як збережено в ai-elevenlabs.json): база знань агента для пошуку
+//   (RAG). Файл вантажимо в ElevenLabs текстом без HTML-коментарів; новий вміст — НОВИЙ документ (у ElevenLabs документи
+//   без версій: правка на місці одразу дійшла б до всіх агентів), попередній id лишається в kbHistory для відкату.
+//   --kb-mode prompt|auto (типово VG_AI_KB_MODE, інакше як збережено, інакше prompt): prompt — документ цілком у підказці
+//   на кожну репліку (мала база; у режимі Realtime пошук будує запит із чернетки відповіді й промахується — замір 02.12),
+//   auto — пошук RAG багатомовною моделлю multilingual_e5_large_instruct (база російською, клієнти — українською).
+//   VG_AI_EL_NAME — інша назва агента (тестова копія; разом з окремим VG_DATA_DIR, щоб не зачепити робочого агента).
 // Створення агента нічого не коштує; розмови витрачають хвилини тарифу ElevenLabs Agents. Запускати — з дозволу власника.
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { loadConfig } from './config.mjs'
 import { makeTokenSource, accessSecret } from './gcp.mjs'
 import { toolsFor, buildInstructions } from './aiprompt.mjs'
 import { ensurePrivateDir, FILE_MODE } from './storage.mjs'
 
 const FORMAT = 'pcm_8000'
-const NAME = 'runferry-voice-gateway'
+const NAME = process.env.VG_AI_EL_NAME || 'runferry-voice-gateway'
+// База знань: модель пошуку й межі вибірки (голос: кілька коротких уривків, а не півдокумента в кожну репліку)
+export const KB_EMBEDDING = 'multilingual_e5_large_instruct'
+export const KB_RAG = { enabled: true, embedding_model: KB_EMBEDDING, max_vector_distance: 0.6, max_documents_length: 12000, max_retrieved_rag_chunks_count: 8 }
 
 const arg = (name, def = null) => {
   const i = process.argv.indexOf(name)
@@ -66,13 +77,23 @@ export function resolveRealtime(value, saved) {
   return v
 }
 
+// База знань: --kb <файл>|off; без прапорця — як збережено (наступний --apply мовчки не прибере базу)
+export function resolveKb(value, saved) {
+  if (value == null || value === '') return saved?.kb ? { keep: saved.kb } : null
+  if (/^(off|none|0)$/i.test(String(value).trim())) return null
+  return { file: path.resolve(String(value)) }
+}
+// Текст для ElevenLabs: без HTML-коментарів (службова примітка файлу), без зайвих порожніх рядків
+export const kbText = (raw) => String(raw ?? '').replace(/<!--[\s\S]*?-->/g, '').replace(/\n{3,}/g, '\n\n').trim()
+export const kbHash = (text) => crypto.createHash('sha256').update(text).digest('hex')
+
 // reasoning_effort ElevenLabs: Sonnet/Haiku — 'none'; у Claude Opus роздуми не вимикаються — 'low'
 export const reasoningEffortFor = (llm) => (/^claude-opus/.test(String(llm || '')) ? 'low' : 'none')
 
 // concurrencyLimit — як VG_MAX_CALLS (config.maxCalls, 2): кожен дзвінок тримає не більше однієї розмови ШІ
-export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit = 2, realtimeModel = null }) {
+export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit = 2, realtimeModel = null, kb = null, name = NAME }) {
   return {
-    name: NAME,
+    name,
     conversation_config: {
       agent: {
         first_message: '', // на кожен дзвінок — переозначення (aiprompt.mjs FIRST_MESSAGES)
@@ -85,6 +106,9 @@ export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLim
           reasoning_effort: reasoningEffortFor(llm),
           temperature: 0.3,
           tool_ids: toolIds,
+          // База знань (RAG): kb — { id, name } документа ElevenLabs; без бази — явно порожньо (стан агента лише з коду)
+          knowledge_base: kb ? [{ type: 'text', id: kb.id, name: kb.name, usage_mode: kb.mode === 'auto' ? 'auto' : 'prompt' }] : [],
+          rag: kb?.mode === 'auto' ? { ...KB_RAG } : { enabled: false },
           built_in_tools: { end_call: null, language_detection: null, transfer_to_number: null, transfer_to_agent: null, skip_turn: null, play_keypad_touch_tone: null, voicemail_detection: null },
         },
       },
@@ -133,12 +157,18 @@ async function main() {
   let saved = null
   try { saved = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { /* ще не створено */ }
   const realtimeModel = resolveRealtime(arg('--realtime', process.env.VG_AI_EL_REALTIME ?? null), saved)
+  const kbChoice = resolveKb(arg('--kb', process.env.VG_AI_KB_FILE ?? null), saved)
+  const kbLocal = kbChoice?.file ? kbText(fs.readFileSync(kbChoice.file, 'utf8')) : null
+  const kbMode = String(arg('--kb-mode', process.env.VG_AI_KB_MODE ?? '') || saved?.kb?.mode || 'prompt').trim().toLowerCase()
+  if (!['prompt', 'auto'].includes(kbMode)) throw new Error(`--kb-mode: ${kbMode} — очікую prompt | auto`)
+  if (kbChoice?.file && !kbLocal) throw new Error(`--kb: файл порожній (${kbChoice.file})`)
   const tools = toolsFor({ resend: !!config.aiResendUrl }).map(toolConfig)
 
   if (!has('--apply') && !has('--show')) {
     process.stdout.write(`План (нічого не змінюю; створити — з --apply):\n`)
     process.stdout.write(`  ${saved?.agentId ? `оновити агента ${saved.agentId}` : 'створити агента'} «${NAME}», LLM ${llm}, realtime ${realtimeModel || 'off'}, голос ${voiceId}, ${FORMAT}, uk, retention_days ${retentionDays}, одночасно ${concurrencyLimit}, без черги\n`)
     process.stdout.write(`  інструменти: ${tools.map((t) => `${t.tool_config.name}${t.tool_config.expects_response ? '' : ' (без відповіді, після фрази)'}`).join(', ')}\n`)
+    process.stdout.write(`  база знань: ${kbChoice?.file ? `${kbChoice.file} (${kbLocal.length} знаків, ${kbHash(kbLocal) === saved?.kb?.hash ? 'вже завантажено' : 'новий документ'}), режим ${kbMode}` : kbChoice?.keep ? `як збережено: ${kbChoice.keep.name} (${kbChoice.keep.id}), режим ${kbMode}` : 'немає'}\n`)
     process.stdout.write(`  файл: ${file}\n\n${JSON.stringify(agentBody({ llm, voiceId, toolIds: ['<id…>'], retentionDays, concurrencyLimit, realtimeModel }), null, 2)}\n`)
     return
   }
@@ -162,6 +192,7 @@ async function main() {
       client_events: c.conversation?.client_events, privacy: a.platform_settings?.privacy, auth: a.platform_settings?.auth?.enable_auth,
       call_limits: a.platform_settings?.call_limits, queueing: a.platform_settings?.queueing_config?.enabled,
       overrides: a.platform_settings?.overrides?.conversation_config_override,
+      realtime_model: c.realtime_model ?? null, knowledge_base: c.agent?.prompt?.knowledge_base, rag: c.agent?.prompt?.rag,
     }, null, 2)}\n`)
     return
   }
@@ -174,14 +205,38 @@ async function main() {
     toolIds.push(res.id || old)
     process.stdout.write(`інструмент ${t.tool_config.name}: ${res.id || old}\n`)
   }
-  const body = agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit, realtimeModel })
+  // База знань: той самий вміст — той самий документ; новий вміст — новий документ, індекс пошуку, лише потім агент
+  let kb = kbChoice?.keep ? { ...kbChoice.keep, mode: kbMode } : null
+  const kbHistory = [...(saved?.kbHistory || [])]
+  if (kbChoice?.file) {
+    const hash = kbHash(kbLocal)
+    if (saved?.kb?.hash === hash) kb = { ...saved.kb, mode: kbMode }
+    else {
+      const name = `${path.basename(kbChoice.file, path.extname(kbChoice.file))} ${hash.slice(0, 8)}`
+      const doc = await api('POST', '/v1/convai/knowledge-base/text', { text: kbLocal, name })
+      process.stdout.write(`база знань: новий документ ${doc.id} «${name}»\n`)
+      let st = null
+      for (let i = 0; i < 40; i++) {
+        st = await api('POST', `/v1/convai/knowledge-base/${doc.id}/rag-index`, { model: KB_EMBEDDING })
+        if (st.status === 'succeeded') break
+        // RAGIndexStatus: new / created / processing — ще йде; failed, rag_limit_exceeded, document_too_small… — відмова
+        if (st.status && !['new', 'created', 'processing'].includes(st.status)) throw new Error(`індекс пошуку ${doc.id}: ${st.status}`)
+        await new Promise((r) => setTimeout(r, 3000))
+      }
+      if (st?.status !== 'succeeded') throw new Error(`індекс пошуку ${doc.id} не готовий за 2 хв — агента не змінюю`)
+      process.stdout.write(`база знань: індекс ${KB_EMBEDDING} готовий\n`)
+      if (saved?.kb?.id) kbHistory.push({ id: saved.kb.id, name: saved.kb.name, hash: saved.kb.hash, until: new Date().toISOString() })
+      kb = { id: doc.id, name, hash, file: kbChoice.file, chars: kbLocal.length, embedding: KB_EMBEDDING, mode: kbMode }
+    }
+  } else if (!kbChoice && saved?.kb?.id) kbHistory.push({ id: saved.kb.id, name: saved.kb.name, hash: saved.kb.hash, until: new Date().toISOString() })
+  const body = agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLimit, realtimeModel, kb })
   let agentId = saved?.agentId || null
   if (agentId) await api('PATCH', `/v1/convai/agents/${agentId}`, body)
   else agentId = (await api('POST', '/v1/convai/agents/create', body)).agent_id
   ensurePrivateDir(config.dataDir)
   // toolIdsOverride: агента оновлено з дозволом переозначати tool_ids — лише тоді шлюз може звужувати набір інструментів
   // на дзвінок (makeElevenLabsProvider toolIds); файл старого формату без нього — переозначення ElevenLabs відхилить
-  const out = { agentId, llm, realtimeModel, voiceId, format: FORMAT, toolIds: Object.fromEntries(tools.map((t, i) => [t.tool_config.name, toolIds[i]])), toolIdsOverride: true, updatedAt: new Date().toISOString() }
+  const out = { agentId, llm, realtimeModel, voiceId, format: FORMAT, toolIds: Object.fromEntries(tools.map((t, i) => [t.tool_config.name, toolIds[i]])), toolIdsOverride: true, ...(kb ? { kb } : {}), ...(kbHistory.length ? { kbHistory } : {}), updatedAt: new Date().toISOString() }
   fs.writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`, { mode: FILE_MODE })
   process.stdout.write(`агент ${agentId} готовий; записано ${file}\n`)
 }

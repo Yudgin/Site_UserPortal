@@ -7,14 +7,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseHours, inHours, hoursText } from './hours.mjs'
-import { buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor, BRAND_TEXTS, HONEST_AI_RULE, RECORDING_NOTE_BRAND, TRANSFER_FAILED_JOIN, CALLBACK_SAVE_FAILED } from './aiprompt.mjs'
+import { KB_CHARGING_RULES, CALL_STYLE_RULES, buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor, BRAND_TEXTS, HONEST_AI_RULE, RECORDING_NOTE_BRAND, TRANSFER_FAILED_JOIN, CALLBACK_SAVE_FAILED } from './aiprompt.mjs'
 import { loadConfig, parseBreaker, CLIENT_TRIAL_TEXTS, JOIN_PROMPT_TEXTS } from './config.mjs'
 import { ringbackWav, ensureRingback } from './storage.mjs'
 import { readWavInfo, isTelephonyWav } from './tts.mjs'
 import { summary, newModesLine, greetingLine } from './gateway.mjs'
 import { buildAiCallDoc, buildAiCallEvent, aiTalked, makeAiCallStore } from './aicalls.mjs'
 import { saveAiTranscript, updateAiTranscript, pruneGatewayData } from './storage.mjs'
-import { toolConfig, agentBody, resolveRealtime } from './ai-setup-elevenlabs.mjs'
+import { toolConfig, agentBody, resolveRealtime, resolveKb, kbText, kbHash, KB_RAG } from './ai-setup-elevenlabs.mjs'
 
 test('робочий час: пн–пт 9–18 за Києвом, кілька проміжків, помилки розбору, текст для моделі', () => {
   const h = parseHours('mon-fri 09:00-18:00')
@@ -568,4 +568,69 @@ test('ElevenLabs: --realtime — модель «мова в мову» або of
   assert.equal(resolveRealtime('off', { realtimeModel: 'eleven_realtime_v1_max' }), null)
   assert.equal(resolveRealtime('ELEVEN_REALTIME_V1_MINI', null), 'eleven_realtime_v1_mini')
   assert.throws(() => resolveRealtime('gpt-realtime', null), /--realtime/)
+})
+
+test('база знань (етап 0, заряджання): агент з документом і пошуком, без бази — явно порожньо; правила в підсказці лише з VG_AI_KB', () => {
+  const kb = { id: 'doc1', name: 'charger abc' }
+  const p = agentBody({ llm: 'claude-sonnet-5-5', voiceId: 'v', toolIds: ['t1'], retentionDays: 30, kb }).conversation_config.agent.prompt
+  // типово (без mode) — документ цілком у підказці, пошук вимкнено; mode auto — пошук RAG багатомовною моделлю
+  assert.deepEqual(p.knowledge_base, [{ type: 'text', id: 'doc1', name: 'charger abc', usage_mode: 'prompt' }])
+  assert.deepEqual(p.rag, { enabled: false })
+  const pa = agentBody({ llm: 'claude-sonnet-5-5', voiceId: 'v', toolIds: ['t1'], retentionDays: 30, kb: { ...kb, mode: 'auto' } }).conversation_config.agent.prompt
+  assert.equal(pa.knowledge_base[0].usage_mode, 'auto')
+  assert.deepEqual(pa.rag, KB_RAG)
+  assert.equal(pa.rag.embedding_model, 'multilingual_e5_large_instruct')
+  const p0 = agentBody({ llm: 'claude-sonnet-5-5', voiceId: 'v', toolIds: [], retentionDays: 30 }).conversation_config.agent.prompt
+  assert.deepEqual(p0.knowledge_base, [])
+  assert.deepEqual(p0.rag, { enabled: false })
+  assert.equal(agentBody({ llm: 'x', voiceId: 'v', toolIds: [], retentionDays: 30, name: 'runferry-voice-gateway-test' }).name, 'runferry-voice-gateway-test')
+  // --kb: без прапорця — як збережено (наступний --apply не прибирає базу мовчки); off — прибрати; шлях — новий файл
+  const saved = { kb: { id: 'doc0', name: 'old', hash: 'h' } }
+  assert.equal(resolveKb(null, null), null)
+  assert.deepEqual(resolveKb(null, saved), { keep: saved.kb })
+  assert.equal(resolveKb('off', saved), null)
+  assert.ok(path.isAbsolute(resolveKb('kb.md', saved).file))
+  // службовий коментар файлу в ElevenLabs не йде; той самий текст — той самий хеш
+  assert.equal(kbText('<!--\nслужбове\n-->\n# Заголовок\n\n\n\nтекст\n'), '# Заголовок\n\nтекст')
+  assert.equal(kbHash('a'), kbHash('a'))
+  assert.notEqual(kbHash('a'), kbHash('b'))
+  // підказка: без VG_AI_KB — без змін; з charging — правила перед «Чого не можна», безпека першою, без чисел із голови
+  const opts = { kind: 'first', v2: true, transferAllowed: true, greeting: 'brand', category: 'unknown' }
+  const a = buildInstructions(opts)
+  const b = buildInstructions({ ...opts, kb: ['charging'] })
+  assert.ok(!a.includes(KB_CHARGING_RULES))
+  assert.ok(b.includes(KB_CHARGING_RULES))
+  assert.ok(b.indexOf(KB_CHARGING_RULES) < b.indexOf('Чого не можна:'))
+  assert.equal(b.replace(`\n${KB_CHARGING_RULES}\n`, ''), a)
+  assert.match(KB_CHARGING_RULES, /Спершу безпека/)
+  assert.match(KB_CHARGING_RULES, /Чисел не вигадуй/)
+  assert.match(KB_CHARGING_RULES, /Ніколи не кажи, що не розумієш російської/)
+  assert.match(KB_CHARGING_RULES, /Помилка на екрані — ще не небезпека/)
+  assert.match(KB_CHARGING_RULES, /не підганяй під те, що показує екран/)
+  assert.doesNotMatch(KB_CHARGING_RULES, /ІІ/)
+  // нічна підказка теж отримує правила; інші теми — ні
+  const n = buildInstructions({ kind: 'after_hours', v2: true, afterHours: true, transferAllowed: false, greeting: 'brand', kb: ['charging'] })
+  assert.ok(n.includes(KB_CHARGING_RULES))
+  assert.ok(!buildInstructions({ ...opts, kb: ['repair'] }).includes(KB_CHARGING_RULES))
+  // VG_AI_KB: список тем, регістр і пробіли не важливі; порожньо — []
+  assert.deepEqual(loadConfig({}).aiKb, [])
+  assert.deepEqual(loadConfig({ VG_AI_KB: ' Charging , ' }).aiKb, ['charging'])
+})
+
+test('правила розмови з живого дзвінка 02.12: у кожній підказці, перед «Чого не можна»; скарга — співчуття, не сухе «заявок немає»', () => {
+  for (const o of [{ kind: 'first', v2: true, transferAllowed: true, greeting: 'brand' }, { kind: 'after_hours', v2: true, afterHours: true }, { kind: 'busy' }]) {
+    const t = buildInstructions(o)
+    assert.ok(t.includes(CALL_STYLE_RULES), o.kind)
+    assert.ok(t.indexOf(CALL_STYLE_RULES) < t.indexOf('Чого не можна:'), o.kind)
+    assert.equal(t.split(CALL_STYLE_RULES).length, 2, `${o.kind}: один раз`)
+  }
+  assert.match(CALL_STYLE_RULES, /Жодну фразу не повторюй двічі/)
+  assert.match(CALL_STYLE_RULES, /Після прощання нічого більше не кажи й інструментів не викликай/)
+  assert.match(CALL_STYLE_RULES, /поспівчувай/)
+  assert.match(CALL_STYLE_RULES, /спершу виклич get_request_status/)
+  assert.match(CALL_STYLE_RULES, /ніколи не кажи йому «зателефонуйте на гарячу лінію»/)
+  assert.match(CALL_STYLE_RULES, /не більше за раз/)
+  // з базою зарядки обидва блоки, правила розмови — першими
+  const k = buildInstructions({ kind: 'first', v2: true, transferAllowed: true, greeting: 'brand', kb: ['charging'] })
+  assert.ok(k.indexOf(CALL_STYLE_RULES) < k.indexOf(KB_CHARGING_RULES))
 })

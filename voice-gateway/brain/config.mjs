@@ -395,6 +395,9 @@ export function loadConfig(env = process.env) {
     aiTransferMax: num(env.VG_AI_TRANSFER_MAX, 1),
     // Що ШІ каже про заявку: minimal — є/немає, скільки, номер; stage — ще й етап (рішення власника)
     aiStatusDetail: String(env.VG_AI_STATUS_DETAIL || '').trim().toLowerCase() === 'stage' ? 'stage' : 'minimal',
+    // Теми, на які ШІ відповідає за базою знань агента (ai-setup-elevenlabs.mjs --kb): VG_AI_KB=charging — заряджання
+    // (етап 0, 2026-12-02). Порожньо — як раніше: правил бази знань у підсказці немає
+    aiKb: String(env.VG_AI_KB || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean),
     // Черга C: нічний черговий — лише ключ зі списку власника VG_MANAGERS; порожньо — вимкнено.
     afterHoursUrgentTo: partyKey(env.VG_AFTER_HOURS_URGENT_TO) || null,
     // Відмітка угоди: явний шлях у заявці або onec/snapshot.raw.*; без прапорця додаткових читань немає.

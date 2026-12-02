@@ -1,0 +1,175 @@
+#!/usr/bin/env node
+// Голосовий замір ШІ-агента ElevenLabs на озвучених питаннях — так, як дзвінок іде через шлюз: та сама підказка на дзвінок,
+// перша фраза й набір інструментів (aiprompt.mjs), звук pcm_8000 у реальному часі (клієнт «слухає» привітання до кінця,
+// потім говорить). Після розмови — знайдені уривки бази знань, затримка й ціна з GET /v1/convai/conversations/{id}.
+// Ключ — Secret Manager (як у ai-setup-elevenlabs.mjs), не друкується. Розмови витрачають хвилини тарифу ElevenLabs.
+//   node voice-gateway/brain/voice-bench.mjs --questions q.json --out results.json [--agent-file <ai-elevenlabs.json>]
+//        [--audio-dir <кеш звуку питань>] [--kb charging] [--label before] [--only C1,C2] [--repeat 3]
+// q.json: [{ "id": "C1", "text": "…", "expect": "що має зробити бот" }] або { "turns": ["…", "…"] } — кілька реплік. Тестового агента — окремим VG_DATA_DIR і
+// VG_AI_EL_NAME через ai-setup-elevenlabs.mjs, щоб не займати місця робочого агента (у нього межа одночасних розмов).
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { loadConfig } from './config.mjs'
+import { makeTokenSource, accessSecret } from './gcp.mjs'
+import { hoursText } from './hours.mjs'
+import { buildInstructions, firstMessageFor, toolsFor, requestStatusFor } from './aiprompt.mjs'
+
+const arg = (name, def = null) => {
+  const i = process.argv.indexOf(name)
+  return i > 0 ? process.argv[i + 1] : def
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const CHUNK = 1600 // 100 мс PCM16 8 кГц
+const BYTES_PER_MS = 16
+
+async function main() {
+  const config = loadConfig()
+  const agentFile = arg('--agent-file', path.join(config.dataDir, 'ai-elevenlabs.json'))
+  const saved = JSON.parse(fs.readFileSync(agentFile, 'utf8'))
+  const questions = JSON.parse(fs.readFileSync(arg('--questions'), 'utf8'))
+  const only = arg('--only') ? new Set(arg('--only').split(',')) : null
+  const outFile = arg('--out')
+  const audioDir = arg('--audio-dir', path.join(path.dirname(outFile), 'audio'))
+  fs.mkdirSync(audioDir, { recursive: true })
+  const kb = (arg('--kb', '') || '').split(',').map((x) => x.trim()).filter(Boolean)
+  const label = arg('--label', 'run')
+  const key = (await accessSecret({ project: config.gcpProject, name: config.ttsSecret, getAccessToken: makeTokenSource() })).trim()
+  const H = { 'xi-api-key': key }
+  const api = config.aiElApi
+
+  // Підказка й перша фраза — як у шлюзі вдень: «ШІ одразу», привітання компанії, оператор дозволений, номер не в базі
+  const session = { kind: 'first', v2: true, variant: 'nodata', category: 'unknown', transferAllowed: true, greeting: 'brand', callbackTo: 'group', afterHours: false }
+  const instructions = buildInstructions({ kb, ...session, hoursText: hoursText(config.workHours), statusDetail: config.aiStatusDetail, transferMode: config.aiFirstTransfer })
+  const firstMessage = firstMessageFor({ ...session, intro: false })
+  const toolNames = toolsFor({ transfer: true, resend: false }).map((t) => t.name)
+  const toolIds = saved.toolIdsOverride ? toolNames.map((n) => saved.toolIds?.[n]).filter(Boolean) : null
+
+  async function utteranceAudio(text) {
+    const f = path.join(audioDir, `${crypto.createHash('sha1').update(text).digest('hex').slice(0, 12)}.pcm`)
+    if (fs.existsSync(f)) return fs.readFileSync(f)
+    const r = await fetch(`${api}/v1/text-to-speech/${saved.voiceId}?output_format=pcm_8000`, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify({ text, model_id: 'eleven_v4_turbo' }) })
+    if (!r.ok) throw new Error(`TTS ${r.status}`)
+    const buf = Buffer.from(await r.arrayBuffer())
+    fs.writeFileSync(f, buf)
+    return buf
+  }
+
+  // Розмова з кількох реплик клієнта: наступну кажемо, коли відповідь ШІ «догра» в реальному часі (байти / 16 на мс)
+  function converse(pcms) {
+    return new Promise(async (resolve) => {
+      const res = { heard: [], agent: [], tools: [], turns: [], conv: null, ttfa: null, err: null }
+      let ws
+      try {
+        const su = await (await fetch(`${api}/v1/convai/conversation/get-signed-url?agent_id=${encodeURIComponent(saved.agentId)}`, { headers: H })).json()
+        ws = new WebSocket(su.signed_url)
+      } catch (e) {
+        res.err = `connect: ${e.message}`
+        return resolve(res)
+      }
+      const silence = Buffer.alloc(CHUNK)
+      let phase = 'greeting'; let lastAudio = 0; let speakEnd = 0; let spanFirst = 0; let spanBytes = 0
+      let turn = -1; let answered = false
+      const cur = () => res.turns[turn]
+      const send = (b) => ws.readyState === 1 && ws.send(JSON.stringify({ user_audio_chunk: b.toString('base64') }))
+      const bg = setInterval(() => { if (phase !== 'speaking') send(silence) }, 100)
+      const t0 = Date.now()
+      let watch = null
+      const done = () => { clearInterval(bg); clearInterval(watch); try { ws.close() } catch { /* уже */ } resolve(res) }
+      ws.onopen = () => {
+        const prompt = { prompt: instructions, ...(toolIds ? { tool_ids: toolIds } : {}) }
+        ws.send(JSON.stringify({ type: 'conversation_initiation_client_data', conversation_config_override: { agent: { first_message: firstMessage, language: 'uk', prompt } } }))
+      }
+      ws.onmessage = (ev) => {
+        let m
+        try { m = JSON.parse(ev.data) } catch { return }
+        if (m.type === 'conversation_initiation_metadata') res.conv = m.conversation_initiation_metadata_event?.conversation_id
+        else if (m.type === 'audio') {
+          lastAudio = Date.now()
+          if (!spanFirst) spanFirst = Date.now()
+          spanBytes += Math.floor((m.audio_event?.audio_base_64 || '').length * 3 / 4)
+          if (phase === 'waiting') { cur().ttfa = +((Date.now() - speakEnd) / 1000).toFixed(2); if (res.ttfa == null) res.ttfa = cur().ttfa; phase = 'reply' }
+        } else if (m.type === 'agent_response' && turn >= 0) { const t = m.agent_response_event?.agent_response; res.agent.push(t); cur().agent.push(t); answered = true }
+        else if (m.type === 'agent_response_correction' && turn >= 0) { const t = `[перебито: ${m.agent_response_correction_event?.corrected_agent_response}]`; res.agent.push(t); cur().agent.push(t) }
+        else if (m.type === 'user_transcript') { const t = m.user_transcription_event?.user_transcript; res.heard.push(t); if (cur()) cur().heard.push(t) }
+        else if (m.type === 'ping') ws.send(JSON.stringify({ type: 'pong', event_id: m.ping_event?.event_id }))
+        else if (m.type === 'client_tool_call') {
+          const c = m.client_tool_call || {}
+          res.tools.push(c.tool_name)
+          if (cur()) cur().tools.push(c.tool_name)
+          if (c.expects_response === false) return
+          const out = c.tool_name === 'get_request_status' ? requestStatusFor(null, { lookupState: 'none', v2: true })
+            : c.tool_name === 'save_question_for_manager' ? { ok: true, callback: true, note: 'Питання записано, передзвін поставлено.' }
+              : { ok: true }
+          ws.send(JSON.stringify({ type: 'client_tool_result', tool_call_id: c.tool_call_id, result: JSON.stringify(out), is_error: false }))
+        } else if (m.type === 'client_error' || m.type === 'error') res.err = JSON.stringify(m).slice(0, 200)
+      }
+      ws.onerror = () => { res.err = res.err || 'ws error'; done() }
+      const playEnd = () => spanFirst + spanBytes / BYTES_PER_MS
+      const played = (now) => lastAudio && now - lastAudio > 500 && now > playEnd() + 700
+      watch = setInterval(async () => {
+        const now = Date.now()
+        // Відповідь скінчилась: звук дограно в реальному часі й далі тиша — 2,5 с після agent_response, без нього 5 с
+        // (друга частина відповіді після інструмента, виклик «після фрази»); 30 с без звуку — кінець у будь-якому разі
+        const replyOver = phase === 'reply' && ((played(now) && now - Math.max(lastAudio, playEnd()) > (answered ? 2500 : 5000)) || now - lastAudio > 30000)
+        if ((phase === 'greeting' && played(now)) || (replyOver && turn + 1 < pcms.length)) {
+          turn += 1; answered = false
+          res.turns.push({ heard: [], agent: [], tools: [], ttfa: null })
+          phase = 'speaking'
+          for (let i = 0; i < pcms[turn].length; i += CHUNK) { send(pcms[turn].subarray(i, i + CHUNK)); await sleep(100) }
+          speakEnd = Date.now(); spanFirst = 0; spanBytes = 0; phase = 'waiting'
+        } else if (replyOver) done()
+        else if (now - t0 > 30000 + 30000 * pcms.length) { res.err = res.err || 'timeout'; done() }
+      }, 100)
+    })
+  }
+
+  async function details(conv) {
+    for (let i = 0; i < 8; i++) {
+      const d = await (await fetch(`${api}/v1/convai/conversations/${conv}`, { headers: H })).json()
+      if (d.status === 'done' || d.status === 'failed') {
+        const ttf = []; const rag = []
+        for (const t of d.transcript || []) {
+          const mm = t.conversation_turn_metrics?.metrics || {}
+          for (const [k, v] of Object.entries(mm)) if (/ttf/i.test(k) && /silence/i.test(k)) ttf.push(+Number(v?.elapsed_time ?? v).toFixed(2))
+          if (t.rag_retrieval_info) rag.push({ chunks: (t.rag_retrieval_info.chunks || []).length, used: (t.rag_retrieval_info.used_chunk_ids || []).length, query: String(t.rag_retrieval_info.retrieval_query || '').slice(0, 120), latency: t.rag_retrieval_info.rag_latency_secs })
+        }
+        const said = (d.transcript || []).filter((t) => t.role === 'agent').slice(1).map((t) => `${t.message || ''}${t.interrupted ? ' [перебито]' : ''}`.trim()).filter(Boolean)
+        // інструменти «після фрази» (transfer, end_call) ElevenLabs викликає, коли фразу дограно, — інколи вже після нашого
+        // закриття; у розшифровці вони є завжди
+        const toolCalls = (d.transcript || []).flatMap((t) => (t.tool_calls || []).map((c) => c.tool_name))
+        return { said, toolCalls, status: d.status, cost: d.metadata?.cost ?? null, charging: d.metadata?.charging ? { call: d.metadata.charging.call_charge, llm: d.metadata.charging.llm_charge } : null, ttfSilence: ttf, rag }
+      }
+      await sleep(5000)
+    }
+    return { status: 'pending' }
+  }
+
+  // --repeat N: кожне питання N разів (розкид відповідей моделі), id з суфіксом #1…#N
+  const repeat = Math.max(1, Number(arg('--repeat', '1')) || 1)
+  const results = []
+  for (const q of questions) {
+    if (only && !only.has(q.id)) continue
+    const texts = Array.isArray(q.turns) ? q.turns : [q.text]
+    const pcms = []
+    for (const t of texts) pcms.push(await utteranceAudio(t))
+    for (let k = 0; k < repeat; k++) {
+      const id = repeat > 1 ? `${q.id}#${k + 1}` : q.id
+      const r = await converse(pcms)
+      results.push({ label, id, question: texts.join(' → '), expect: q.expect || null, ...r })
+      process.stdout.write(`${JSON.stringify({ label, id, ttfa: r.ttfa, heard: r.heard.join(' | '), tools: r.tools, agent: r.agent.join(' ').slice(0, 300), err: r.err })}\n`)
+      await sleep(2000)
+    }
+  }
+  await sleep(15000)
+  for (const r of results) if (r.conv) r.details = await details(r.conv)
+  fs.writeFileSync(outFile, `${JSON.stringify({ label, agentId: saved.agentId, kb, at: new Date().toISOString(), results }, null, 1)}\n`)
+  process.stdout.write(`записано ${outFile}\n`)
+}
+
+if (process.argv[1]?.endsWith('voice-bench.mjs')) {
+  main().catch((e) => {
+    process.stdout.write(`ошибка: ${e.message}\n`)
+    process.exit(1)
+  })
+}
