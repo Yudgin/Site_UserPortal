@@ -123,7 +123,7 @@ test('налаштування: типові значення, власник з
   const s = normalizeFeedSettings(null, { OWNER_TELEGRAM_CHAT_ID: '777000111' })
   assert.equal(s.enabled, false)
   assert.equal(s.chatId, null)
-  assert.deepEqual(s.lines, ['+380679278039', '+380443338049'])
+  assert.deepEqual(s.lines, ['+380679278039', '+380443338049', '+380679468531']) // 0679468531 — колишня Camarad, наша з 2026-12-02
   assert.deepEqual(s.ownerIds, ['777000111'])
   const t = normalizeFeedSettings({ enabled: true, chatId: -100123, threads: { incoming: '7', outgoing: 'x' }, lines: ['0679278039', 'сміття'], ownerIds: ['42'], since: '2026-12-02T06:00:00Z', windowMin: 99999 }, {})
   assert.equal(t.chatId, '-100123')
@@ -133,7 +133,7 @@ test('налаштування: типові значення, власник з
   assert.equal(t.sinceMs, Date.parse('2026-12-02T06:00:00Z'))
   assert.equal(t.windowMin, 1380)
   assert.deepEqual(normalizeFeedSettings({ lines: [] }).lines, []) // [] — свідомо всі лінії
-  assert.deepEqual(normalizeFeedSettings({ lines: ['сміття'] }).lines, ['+380679278039', '+380443338049'])
+  assert.deepEqual(normalizeFeedSettings({ lines: ['сміття'] }).lines, ['+380679278039', '+380443338049', '+380679468531'])
 })
 
 test('формат: тривалість, час за Києвом, номер, екранування, підписи ліній', () => {
@@ -237,7 +237,7 @@ test('початок: повідомлення в тему «Вхідні», д�
   assert.equal(doc.state, 'sent')
 
   assert.equal(await feed.onCallSettings({ ...ev, eventId: 'T', test: true }), null)
-  assert.equal(await feed.onCallSettings({ ...ev, eventId: 'C', fields: { ...ev.fields, pbxNumber: '0679468531' } }), null) // camarad
+  assert.equal(await feed.onCallSettings({ ...ev, eventId: 'C', fields: { ...ev.fields, pbxNumber: '0441234567' } }), null) // чужа лінія
   assert.equal(await feed.onCallSettings({ ...ev, eventId: 'O', at: '2026-12-02T05:00:00Z' }), null) // до прив'язки групи
   assert.equal(await feed.onCallSettings({ ...ev, eventId: 'A', fields: { ...ev.fields, callType: '1', internalNumber: 'Звонок 6101233', trunkNumber: '0443338049' } }), null) // застосунок
   // вихідний — у тему «Вихідні» за trunkNumber
@@ -340,7 +340,7 @@ test('тік: розмова з ботом чекає резюме шлюзу, �
 test('тік: дзвінок із застосунку — одне повідомлення (клієнт із заявки), друге плече пропущено; чужа лінія, SMS, до since — пропущено', async () => {
   const leg1 = { generalCallID: '6932438356', startTime: sec('2026-12-02T08:40:00Z'), callType: '1', internalNumber: 'Звонок 6101233', externalNumber: '0670000111', waitsec: 5, billsec: 95, disposition: 'ANSWER', pbxNumberData: { number: '0443338049' }, historyData: [] }
   const leg2 = { ...leg1, generalCallID: '6932438360', externalNumber: '0671234567' }
-  const camarad = { ...REC_VM, generalCallID: '7000000001', pbxNumberData: { number: '0679468531' } }
+  const foreignLine = { ...REC_VM, generalCallID: '7000000001', pbxNumberData: { number: '0441234567' } }
   const sms = { ...REC_VM, generalCallID: '7000000002', disposition: 'SMS-SUCCESS', historyData: [] }
   const old = { ...REC_VM, generalCallID: '7000000003', startTime: sec('2026-12-02T05:00:00Z') }
   const db = memDb({
@@ -349,7 +349,7 @@ test('тік: дзвінок із застосунку — одне повідо
     'serviceRequests/sr-1': SR,
     'serviceRequests/sr-1/calls/binotel-6932438356': { status: 'summarized', employeeName: 'Олег Майстер', clientPhone: '+380671234567', clientName: 'Петренко Іван', durationSec: 95, summary: { text: 'Суть: домовилися про відправку.' }, recording: { path: 'x.mp3' } },
   })
-  const { feed, tg } = mount(db, { list: [leg1, leg2, camarad, sms, old], extra: { lookupClient: async (p) => (p === '+380671234567' ? { requests: [{ id: 'sr-1', ...SR }], profile: null, orders: [] } : null) } })
+  const { feed, tg } = mount(db, { list: [leg1, leg2, foreignLine, sms, old], extra: { lookupClient: async (p) => (p === '+380671234567' ? { requests: [{ id: 'sr-1', ...SR }], profile: null, orders: [] } : null) } })
   const r = await feed.tick()
   assert.equal(r.posted, 1)
   const msg = tg.calls.find((c) => c.method === 'sendMessage')

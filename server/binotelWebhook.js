@@ -151,9 +151,10 @@ export const DEFAULT_ROUTING = {
   enabled: true, // false → завжди {} (повністю логіка 1С)
   scope: 'test', // 'test' — відповідаємо лише номерам з testNumbers; 'all' — усім
   testNumbers: [],
-  // Білий список ліній Runferry (pbxNumber вхідного). Решта ліній АТС (camarad 0679468531 — близько третини вхідних)
-  // → {} 'bypass-line': інакше наш routeData перебив би сценарій чужої лінії. [] у документі — без фільтра.
-  lines: ['+380679278039', '+380443338049'],
+  // Білий список ліній Runferry (pbxNumber вхідного). Решта ліній АТС → {} 'bypass-line': інакше наш routeData перебив
+  // би сценарій чужої лінії. [] у документі — без фільтра. 0679468531 (колишня лінія Camarad, ≈ чверть вхідних) — теж
+  // Runferry: слово власника 2026-12-02 «сайта Camarad уже давно нету и все входящие обрабатывает ранферри».
+  lines: ['+380679278039', '+380443338049', '+380679468531'],
   // 'passthrough' — routeData не віддаємо (сценарій лінії); 'route' — routeId; 'byClient' — сценарій за категорією
   // клієнта з categoryRoutes (схема сесії «Голосові заглушки для сценаріїв Binotel», 2026-10-16)
   mode: 'passthrough',
@@ -210,7 +211,7 @@ export function normalizeRouting(doc) {
   const days = (v, def) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : def)
   const assigned = d.assignedToEmployeeNumber == null ? '' : String(d.assignedToEmployeeNumber).trim()
   // lines: [] — свідомо без фільтра; непорожній масив без жодного валідного номера (опечатка, «a, b» одним рядком)
-  // — НЕ вимикає фільтр, а лишає типовий список (інакше лінія camarad отримала б наш routeData).
+  // — НЕ вимикає фільтр, а лишає типовий список (інакше чужа лінія отримала б наш routeData).
   let lines = DEFAULT_ROUTING.lines
   if (Array.isArray(d.lines)) {
     const parsed = d.lines.flatMap((x) => str(x).split(/[,;]/)).map((x) => normPhone(x)).filter(Boolean)

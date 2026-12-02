@@ -489,23 +489,25 @@ test('ревʼю: номер у заявці/замовленні без «+» �
   assert.equal(isOpen(SR({ status: 'done', createdAt: daysAgo(40), doneAt: daysAgo(3) }), NOW), true)
 })
 
-test('лінії: чужа лінія (camarad) і вхідний без pbxNumber → {} bypass-line; вихідний і lines [] — без фільтра', () => {
+test('лінії: чужа лінія і вхідний без pbxNumber → {} bypass-line; колишня Camarad 0679468531 — наша; вихідний і lines [] — без фільтра', () => {
   const routing = normalizeRouting({ scope: 'all', mode: 'route', routeId: 466367 })
-  assert.deepEqual(routing.lines, ['+380679278039', '+380443338049'])
+  assert.deepEqual(routing.lines, ['+380679278039', '+380443338049', '+380679468531'])
   const ours = decideCallSettings({ fields: { ...fields, pbxNumber: '0679278039' }, routing, lookup, nowMs: NOW })
   assert.deepEqual(ours.response.routeData, { type: 'route', id: 466367 })
-  const camarad = decideCallSettings({ fields: { ...fields, pbxNumber: '0679468531' }, routing, lookup, nowMs: NOW })
-  assert.deepEqual(camarad, { response: {}, decision: 'bypass-line' })
+  // 0679468531 — колишня лінія Camarad, з 2026-12-02 лінія Runferry (слово власника): бот відповідає і там
+  assert.deepEqual(decideCallSettings({ fields: { ...fields, pbxNumber: '0679468531' }, routing, lookup, nowMs: NOW }).response.routeData, { type: 'route', id: 466367 })
+  const foreign = decideCallSettings({ fields: { ...fields, pbxNumber: '0441234567' }, routing, lookup, nowMs: NOW })
+  assert.deepEqual(foreign, { response: {}, decision: 'bypass-line' })
   assert.equal(decideCallSettings({ fields: { ...fields, pbxNumber: undefined }, routing, lookup, nowMs: NOW }).decision, 'bypass-line')
   assert.equal(decideCallSettings({ fields: { ...fields, pbxNumber: '380443338049' }, routing, lookup, nowMs: NOW }).decision, 'route') // формат не важливий
   const out = decideCallSettings({ fields: { ...fields, callType: '1', pbxNumber: undefined, internalNumber: '906' }, routing, lookup, nowMs: NOW })
   assert.equal(out.decision, 'outgoing')
   assert.ok(out.response.customerData)
   const noFilter = normalizeRouting({ scope: 'all', mode: 'route', routeId: 466367, lines: [] })
-  assert.equal(decideCallSettings({ fields: { ...fields, pbxNumber: '0679468531' }, routing: noFilter, lookup, nowMs: NOW }).decision, 'route')
+  assert.equal(decideCallSettings({ fields: { ...fields, pbxNumber: '0441234567' }, routing: noFilter, lookup, nowMs: NOW }).decision, 'route')
   // тестовий номер на чужій лінії теж в обхід (фільтр лінії раніше за scope)
   const test = normalizeRouting({ scope: 'test', testNumbers: ['0675499555'] })
-  assert.equal(decideCallSettings({ fields: { ...fields, pbxNumber: '0679468531' }, routing: test, lookup, nowMs: NOW }).decision, 'bypass-line')
+  assert.equal(decideCallSettings({ fields: { ...fields, pbxNumber: '0441234567' }, routing: test, lookup, nowMs: NOW }).decision, 'bypass-line')
 })
 
 test('відправлено (shipped) без відомого отримання: вікно transitMaxDays (21), а не 180 днів; дата купівлі лише з soldAt', () => {
