@@ -834,7 +834,9 @@ RTP-портах (идёт звонок) скрипт не перезапуск�
 
 **Журналы.** Строки шлюза — `journalctl -u runferry-voice-gateway -f` (время в строке — Киев); лог движка pjsip и
 журнал звонков — `/var/lib/runferry-voice-gateway/data/logs/` и `…/data/calls-*.jsonl`. Остановка / запуск —
-`systemctl stop|start runferry-voice-gateway`; настройки — правка `voice-gateway.env` и `systemctl restart`.
+`systemctl stop|start runferry-voice-gateway`; настройки — правка `voice-gateway.env` и `systemctl restart`. Разбор
+звонка (паузы до «ИИ на линии» и до первого звука ИИ `aiSpoke`, итог, сессии ИИ, запись в Firestore; текст реплик — только
+у тестовых номеров) — `deploy/call-report.mjs [gcid]`, команда в шапке файла.
 
 **Надзор.** `Restart=always` через 5 с: падение мозга, выход после частых падений движка (> 5 за 10 мин), ошибка старта
 (нет сети при загрузке → Secret Manager недоступен, код 2) — systemd поднимает снова, без предела попыток. Единичное
