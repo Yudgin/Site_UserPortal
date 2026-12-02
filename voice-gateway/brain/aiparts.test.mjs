@@ -220,7 +220,7 @@ test('«ШІ одразу»: перші фрази — дослівно черн
   // ніч + відкрита невиконана заявка — новий AI-AFTER-HOURS-REQUEST
   assert.equal(firstMessageFor({ kind: 'after_hours', intro: true, v2: true, afterHours: true, category: 'openRequest' }), `${speakable(AI_TEXTS.afterHoursRequest.full)} ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'transfer_failed', note: { question: 'Де?' }, v2: true, announced: true }), `З’єднати не вдалося — я передам ваше запитання, і вам передзвонять. ${CALLBACK_PROMISE}`)
-  assert.equal(firstMessageFor({ kind: 'transfer_failed', note: null, v2: true, afterHours: true, announced: true }), `На жаль, з’єднати вас з оператором не вдалося. Ми вже повідомили про ваш дзвінок — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'transfer_failed', note: null, v2: true, afterHours: true, announced: true }), `На жаль, з’єднати вас з оператором не вдалося. Що передати менеджеру? ${CALLBACK_PROMISE}`)
   // обговорення
   assert.equal(firstMessageFor({ kind: 'discussion_failed', intro: true, v2: true }), `${speakable(AI_TEXTS.dsFailed.short)} ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'discussion_unavailable', intro: true, v2: true }), `${speakable(AI_TEXTS.dsUnavailable.short)} ${CALLBACK_PROMISE}`)
@@ -470,12 +470,12 @@ const BRAND_HELLO = 'Вас вітає компанія Runferry!'
 const DISCLOSURE = /[Вв]іртуальн|[Шш]тучн|ШІ|записуємо|записується|[Лл]юдин|Вам відповідає|Тепер із вами говорить/
 const tailOf = (t) => speakable(t.slice(t.indexOf('‖') + 1))
 
-test('VG_GREETING=brand: перша фраза — удень дослівно «Вас вітає компанія Runferry! Чим можу допомогти?», уночі привітання + фраза про неробочий час; після невдалого набору, 16 і в повторній сесії — нейтрально без привітання; ні запису, ні «віртуальний помічник / штучний інтелект», людиною не називається', () => {
+test('VG_GREETING=brand: перша фраза — удень дослівно «Вас вітає компанія Runferry! Розкажіть, будь ласка, з якого питання ви телефонуєте.», уночі привітання + фраза про неробочий час; після невдалого набору, 16 і в повторній сесії — нейтрально без привітання; ні запису, ні «віртуальний помічник / штучний інтелект», людиною не називається', () => {
   // удень «ШІ одразу»: AI-FIRST-REQUEST / -GENERAL / -NODATA і запасне привітання — один текст власника, повний і короткий
   for (const variant of ['request', 'general', 'nodata']) for (const intro of [true, false]) for (const afterHours of [false, true]) {
-    assert.equal(firstMessageFor({ kind: 'first', variant, intro, v2: true, afterHours, greeting: 'brand' }), 'Вас вітає компанія Runferry! Чим можу допомогти?')
+    assert.equal(firstMessageFor({ kind: 'first', variant, intro, v2: true, afterHours, greeting: 'brand' }), 'Вас вітає компанія Runferry! Розкажіть, будь ласка, з якого питання ви телефонуєте.')
   }
-  assert.equal(speakable(BRAND_TEXTS.first.short), 'Вас вітає компанія Runferry! Чим можу допомогти?')
+  assert.equal(speakable(BRAND_TEXTS.first.short), 'Вас вітає компанія Runferry! Розкажіть, будь ласка, з якого питання ви телефонуєте.')
   assert.equal(speakable(BRAND_TEXTS.first.full), speakable(BRAND_TEXTS.first.short))
   assert.deepEqual([BRAND_TEXTS.greeting.full, BRAND_TEXTS.greeting.short], [BRAND_HELLO, BRAND_HELLO])
   // ніч (і в старому режимі VG_NO_ANSWER_MODE=ai): привітання компанії + AI-AFTER-HOURS(-REQUEST) без «Вам відповідає…»
@@ -490,14 +490,14 @@ test('VG_GREETING=brand: перша фраза — удень дослівно �
   assert.equal(firstMessageFor({ kind: 'discussion_failed', v2: true, greeting: 'brand' }), `Вам передзвонять — що передати менеджеру? ${CALLBACK_PROMISE}`)
   // старий режим після 04 і невдалого набору; повторна сесія — без «Вам відповідає…», без привітання
   assert.equal(firstMessageFor({ kind: 'busy', greeting: 'brand' }), `З’єднати не вдалося. Що передати менеджеру? ${CALLBACK_PROMISE}`)
-  assert.equal(firstMessageFor({ kind: 'busy', afterHours: true, greeting: 'brand' }), `На жаль, з’єднати вас з оператором не вдалося. Ми вже повідомили про ваш дзвінок — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'busy', afterHours: true, greeting: 'brand' }), `На жаль, з’єднати вас з оператором не вдалося. Що передати менеджеру? ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, note: { question: 'Де?' }, greeting: 'brand' }), `З’єднати не вдалося — я передам ваше запитання, і вам передзвонять. ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, failedBy: 'join', greeting: 'brand' }), `${speakable(TRANSFER_FAILED_JOIN.none)} ${CALLBACK_PROMISE}`)
   // перезвін не записано: без обіцянки передзвону; привітання — лише якщо сесія відкриває розмову
   assert.equal(firstMessageFor({ kind: 'after_hours', v2: true, afterHours: true, callbackStored: false, greeting: 'brand' }), `${BRAND_HELLO} ${CALLBACK_SAVE_FAILED}`)
   assert.equal(firstMessageFor({ kind: 'busy', callbackStored: false, greeting: 'brand' }), CALLBACK_SAVE_FAILED)
-  // угоду не прийнято (C4): правило лишається — між привітанням і «Чим можу допомогти?»
-  assert.equal(firstMessageFor({ kind: 'first', variant: 'request', category: 'openRequest', v2: true, needsTerms: true, greeting: 'brand' }), `${BRAND_HELLO} ${TERMS_REQUIRED} Чим можу допомогти?`)
+  // угоду не прийнято (C4): правило лишається — між привітанням і «Розкажіть, будь ласка, з якого питання ви телефонуєте.»
+  assert.equal(firstMessageFor({ kind: 'first', variant: 'request', category: 'openRequest', v2: true, needsTerms: true, greeting: 'brand' }), `${BRAND_HELLO} ${TERMS_REQUIRED} Розкажіть, будь ласка, з якого питання ви телефонуєте.`)
   // повний перебір: жодного розкриття ШІ, запису чи «людини»; привітання — рівно один раз і лише там, де сесія відкриває розмову
   const OPENS = ['first', 'after_hours', 'discussion_unavailable', 'discussion_after_hours']
   let n = 0
@@ -558,7 +558,7 @@ test('VG_GREETING: config — типово disclose, brand (регістр і п
   assert.deepEqual(pick({ VG_GREETING: 'brnd' }), ['disclose', true])
   const c = loadConfig({ VG_ANSWER_MODE: 'ai', VG_NO_ANSWER_MODE: 'ai', VG_GREETING: 'brand', VG_CLIENT_SYNTH: 'trial', VG_ALLOWED_CALLERS: '+380500000001' })
   assert.match(newModesLine({ ...c, prompts: { intro: '/w/80.wav' } }, { aiReady: true, clientTrial: true, introSynth: true }), /ИИ сразу \(вступление не играется — VG_GREETING=brand,/)
-  assert.match(greetingLine(c), /^приветствие ИИ \(VG_GREETING=brand\): «Вас вітає компанія Runferry! Чим можу допомогти\?» — без вступления 80, без объявления о записи/)
+  assert.match(greetingLine(c), /^приветствие ИИ \(VG_GREETING=brand\): «Вас вітає компанія Runferry! Розкажіть, будь ласка, з якого питання ви телефонуєте\.» — без вступления 80, без объявления о записи/)
   assert.match(greetingLine(loadConfig({ VG_NO_ANSWER_MODE: 'ai', VG_GREETING: 'brand' })), /^приветствие ИИ/)
   assert.match(greetingLine(loadConfig({ VG_GREETING: 'brand' })), /не действует/)
   assert.equal(greetingLine(loadConfig({ VG_ANSWER_MODE: 'ai' })), null, 'типово рядка немає — банер як і був')

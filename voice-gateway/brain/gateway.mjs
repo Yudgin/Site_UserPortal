@@ -34,7 +34,7 @@ import { ensurePrivateDir, makeDailyLog, pruneGatewayData, makeVoicemailPath, ma
 import { startAudioServer } from './audiosock.mjs'
 import { createAgent } from './agent.mjs'
 import { makeElevenLabsProvider } from './realtime-elevenlabs.mjs'
-import { buildInstructions, firstMessageFor, toolsFor, speakable } from './aiprompt.mjs'
+import { buildInstructions, firstMessageFor, toolsFor, speakable, BRAND_TEXTS } from './aiprompt.mjs'
 import { hoursText } from './hours.mjs'
 import { makeAiCallStore } from './aicalls.mjs'
 import { makeStaffState } from './staffstate.mjs'
@@ -291,7 +291,7 @@ export function newModesLine(config, { aiReady = false, clientTrial = false, int
 export function greetingLine(config) {
   if (config.greetingMode !== 'brand') return null
   return config.answerMode === 'ai' || config.noAnswerMode === 'ai'
-    ? 'приветствие ИИ (VG_GREETING=brand): «Вас вітає компанія Runferry! Чим можу допомогти?» — без вступления 80, без объявления о записи и без «віртуальний помічник»; на прямой вопрос «человек или ИИ» ИИ отвечает честно'
+    ? `приветствие ИИ (VG_GREETING=brand): «${speakable(BRAND_TEXTS.first.short)}» — без вступления 80, без объявления о записи и без «віртуальний помічник»; на прямой вопрос «человек или ИИ» ИИ отвечает честно`
     : 'VG_GREETING=brand не действует: ИИ выключен (нет VG_ANSWER_MODE=ai / VG_NO_ANSWER_MODE=ai)'
 }
 

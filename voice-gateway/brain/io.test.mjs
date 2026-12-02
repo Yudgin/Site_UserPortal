@@ -819,7 +819,7 @@ test('gateway: VG_GREETING=brand — рядок «приветствие ИИ» 
   })
   const a = await run({ VG_GREETING: 'brand' })
   assert.equal(a.code, 0, a.out)
-  assert.match(a.out, /приветствие ИИ \(VG_GREETING=brand\): «Вас вітає компанія Runferry! Чим можу допомогти\?» — без вступления 80, без объявления о записи/)
+  assert.match(a.out, /приветствие ИИ \(VG_GREETING=brand\): «Вас вітає компанія Runferry! Розкажіть, будь ласка, з якого питання ви телефонуєте\.» — без вступления 80, без объявления о записи/)
   assert.match(a.out, /ИИ сразу \(ИИ не готов — по-старому\) \(вступление не играется — VG_GREETING=brand,/)
   assert.doesNotMatch(a.missing, /вступление 80/, `brand: ${a.missing}`)
   assert.match(a.missing, /\(82[,)]/, `brand: 82 нужна, как и раньше: ${a.missing}`)

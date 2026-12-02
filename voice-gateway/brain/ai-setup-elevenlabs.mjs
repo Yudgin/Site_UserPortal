@@ -116,7 +116,9 @@ export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLim
       // keywords: співпраця… — рішення власника 2026-12-02 (дзвінок 7033777910: «співпраця» тричі розпізнано хибно)
       asr: { provider: 'scribe_v3_live', quality: 'high', user_input_audio_format: FORMAT, keywords: ['Runferry', 'кораблик', 'прикормочний', 'ехолот', 'пульт', 'співпраця', 'співпрацю', 'дропшипінг', 'опт', 'партнер', 'магазин'] },
       tts: { model_id: 'eleven_v4_turbo', voice_id: voiceId, agent_output_audio_format: FORMAT, stability: 0.5, speed: 1.0, similarity_boost: 0.8 },
-      turn: { turn_timeout: 7, turn_eagerness: 'normal', silence_end_call_timeout: -1 },
+      // turn_timeout 4 (було 7; рішення власника 2026-12-02): 3 з 5 клієнтів мовчали після привітання ~12 с — «Ви ще на лінії?»
+      // раніше. Діє й посеред розмови (клієнт шукає напис на етикетці — перепитає вже через 4 с)
+      turn: { turn_timeout: 4, turn_eagerness: 'normal', silence_end_call_timeout: -1 },
       // null — звичайний ланцюжок (asr → llm → tts вище); інакше ElevenLabs веде розмову своєю моделлю «мова в мову»
       realtime_model: realtimeModel || null,
       conversation: {

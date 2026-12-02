@@ -2439,14 +2439,14 @@ test('B1: початок fallback-аудіо не підтверджує ого�
 const BRAND = { answerMode: 'ai', greetingMode: 'brand', prompts: { ...PROMPTS, intro: '/p/intro.wav', introShort: '/p/intro-s.wav', aiDown: '/p/ai-down.wav' } }
 const NO_DISCLOSURE = /[Вв]іртуальн|[Шш]тучн|ШІ|записуємо|записується|[Лл]юдин|Вам відповідає/
 
-test('VG_GREETING=brand: 80 не грає навіть із WAV → ШІ first одразу після пошуку: «Вас вітає компанія Runferry! Чим можу допомогти?», правило чесної відповіді; з\'єднати можна з першої сесії → картка → «1» → REFER → connected; у журналі greeting brand, intro_failed немає', async () => {
+test('VG_GREETING=brand: 80 не грає навіть із WAV → ШІ first одразу після пошуку: «Вас вітає компанія Runferry! Розкажіть, будь ласка, з якого питання ви телефонуєте.», правило чесної відповіді; з\'єднати можна з першої сесії → картка → «1» → REFER → connected; у журналі greeting brand, intro_failed немає', async () => {
   const h = harness({ config: BRAND })
   await answered(h)
   assert.equal(h.sent('play').length, 0, '80 не грає, привітання 04 і утримання теж')
   const s = h.ai.sessions[0]
   assert.ok(s, 'ШІ — одразу після пошуку клієнта')
   assert.deepEqual([s.opts.kind, s.opts.variant, s.opts.intro, s.opts.greeting, s.opts.transferAllowed, s.opts.announced, s.opts.category], ['first', 'request', false, 'brand', true, false, 'openRequest'])
-  assert.equal(firstMessageFor(s.opts), 'Вас вітає компанія Runferry! Чим можу допомогти?')
+  assert.equal(firstMessageFor(s.opts), 'Вас вітає компанія Runferry! Розкажіть, будь ласка, з якого питання ви телефонуєте.')
   const ins = buildInstructions(s.opts)
   assert.ok(ins.includes(HONEST_AI_RULE))
   assert.doesNotMatch(ins, /уже почув на початку дзвінка/)
