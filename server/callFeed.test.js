@@ -49,7 +49,9 @@ function memDb(seed = {}) {
     },
   })
   const col = (cpath) => ({ doc: (id) => docRef(`${cpath}/${id || `auto${Math.random().toString(36).slice(2, 8)}`}`), ...query(cpath, []) })
-  return { collection: (name) => col(name), store, writes, get: (p) => store.get(p) }
+  // Транзакція без ізоляції — достатньо для одного процесу тестів (voicemail.js: захоплення й збереження).
+  const runTransaction = async (fn) => fn({ get: (ref) => ref.get(), set: (ref, v, opts) => ref.set(v, opts) })
+  return { collection: (name) => col(name), store, writes, get: (p) => store.get(p), runTransaction }
 }
 
 // Telegram: записує виклики; sendMessage → message_id по черзі.
@@ -106,6 +108,7 @@ const mount = (db, { tg = fakeTg(), list = [], history = {}, online = () => [], 
   const byId = (arr) => Object.fromEntries(arr.map((x) => [x.generalCallID, x]))
   const feed = registerCallFeed(null, {
     adminDb: db, env, telegram: tg, now: () => NOW, log: () => {}, siteUrl: 'https://my.runferry.com', liveTimers: false,
+    voicemail: null, // розшифровку голосової пошти тестуємо окремо (підробка через extra)
     binotel: async (method, body) => {
       binotelCalls.push({ method, body })
       if (method === 'stats/history-by-external-number') return { status: 'success', callDetails: byId(history[body.externalNumbers[0]] || []) }
@@ -199,7 +202,7 @@ test('текст: початок і підсумок вхідного з зая�
   const unknown = clientInfo({ phone: '+380505550011', lookup: { requests: [], profile: null, orders: [] }, nowMs: NOW })
   const vm = renderFinal({ rec: REC_VM, client: unknown, s, nowMs: NOW })
   assert.match(vm, /^📼 <b>Вхідний<\/b> · 10:20 · гаряча лінія/)
-  assert.match(vm, /👤 \+380505550011\nℹ️ Немає в базі порталу/)
+  assert.match(vm, /👤 \+380505550011 · <a href="https:\/\/my\.runferry\.com\/client\/380505550011">картка клієнта<\/a>\nℹ️ Немає в базі порталу/)
   assert.match(vm, /⏱ Голосова пошта: залишив повідомлення · чекав 58 с/)
   assert.match(vm, /↪️ ШІ-бот 901 — недоступний → оператор 906 — недоступний → голосова пошта/)
   assert.match(vm, /#голосова_пошта/)
@@ -213,6 +216,71 @@ test('текст: початок і підсумок вхідного з зая�
   assert.match(busy, /⏱ Зайнято · гудки 21 с/)
   // прихований номер
   assert.match(renderStart({ direction: 'in', atMs: NOW, nowMs: NOW, line: '+380679278039', client: clientInfo({ phone: '' }), s }), /👤 Прихований номер/)
+})
+
+// ---------- голосова пошта: розшифровка (voicemail.js) ----------
+
+const VM_DONE = {
+  gcid: '7032286394', status: 'done',
+  transcript: { text: 'Вітаю! Вчора домовлялися, що сьогодні мене наберуть о другій. Я замовляв Solo V2 <520>.', durationSec: 13.6 },
+  ai: { kind: 'message', gist: 'Чекає дзвінка щодо замовлення Solo V2.', next: 'Передзвонити до 14:00', callback: true },
+}
+
+test('голосова пошта: суть, дослівно, передзвін і посилання на картку; тиша й автовідповідь — пропущений', () => {
+  const s = normalizeFeedSettings({})
+  const client = clientInfo({ phone: '+380505550011', lookup: { requests: [], profile: null, orders: [] }, nowMs: NOW })
+  assert.equal(client.card, 'https://my.runferry.com/client/380505550011')
+  const done = renderFinal({ rec: REC_VM, client, s, nowMs: NOW, vm: VM_DONE })
+  assert.match(done, /^📼 <b>Вхідний<\/b>/)
+  assert.match(done, /⏱ Голосова пошта: залишив повідомлення · чекав 58 с/)
+  assert.match(done, /<blockquote>Суть: Чекає дзвінка щодо замовлення Solo V2\.\nДалі: Передзвонити до 14:00<\/blockquote>/)
+  assert.match(done, /🗒 Дослівно \(14 с\):\n<blockquote expandable>Вітаю! .*Solo V2 &lt;520&gt;\.<\/blockquote>/)
+  assert.match(done, /🔁 Потрібен передзвін/)
+  assert.match(done, /🎧 Прослухати — <a href="https:\/\/my\.runferry\.com\/client\/380505550011">у картці клієнта<\/a>/)
+  assert.match(done, /#голосова_пошта #передзвонити$/)
+
+  const auto = renderFinal({ rec: REC_VM, client, s, nowMs: NOW, vm: { status: 'empty', ai: { kind: 'auto' }, transcript: { text: 'Виклик отримано' } } })
+  assert.match(auto, /^❌ <b>Вхідний<\/b>/)
+  assert.match(auto, /⏱ Голосова пошта: нічого не залишив · чекав 58 с/)
+  assert.match(auto, /🔇 Людина нічого не сказала — лише автовідповідь оператора зв’язку/)
+  assert.match(auto, /#пропущений$/)
+  assert.doesNotMatch(auto, /#голосова_пошта|Дослівно/)
+  assert.match(renderFinal({ rec: REC_VM, client, s, nowMs: NOW, vm: { status: 'empty', ai: null } }), /🔇 У повідомленні немає слів/)
+  assert.match(renderFinal({ rec: REC_VM, client, s, nowMs: NOW, vm: { status: 'pending' } }), /🎙 Розшифровую повідомлення…/)
+  assert.match(renderFinal({ rec: REC_VM, client, s, nowMs: NOW, vm: { status: 'failed' } }), /⚠️ Розшифрувати повідомлення не вдалося\n🎧 Прослухати/)
+  assert.match(renderFinal({ rec: REC_VM, client, s, nowMs: NOW, vm: { status: 'timeout' } }), /⚠️ АТС не віддала запис повідомлення/)
+  // прихований номер — без посилання на картку
+  assert.equal(clientInfo({ phone: '' }).card, null)
+  assert.doesNotMatch(renderFinal({ rec: REC_VM, client: clientInfo({ phone: '' }), s, nowMs: NOW, vm: VM_DONE }), /картц|картка/)
+})
+
+test('тік: голосова пошта чекає розшифровку (awaiting), потім те саме повідомлення доповнюється текстом', async () => {
+  const db = memDb({ 'system/telegramCallFeed': { ...FEED, summaryWaitMin: 60 } }) // дзвінок скінчився 23 хв тому
+  const tg = fakeTg()
+  let vmState = { gcid: REC_VM.generalCallID, status: 'pending' }
+  const steps = []
+  const voicemail = { step: async (a) => { steps.push(a); return vmState } }
+  const { feed } = mount(db, { tg, list: [REC_VM], extra: { voicemail } })
+  const r1 = await feed.tick()
+  assert.equal(r1.posted, 1)
+  assert.equal(db.get('callFeed/g-7032286394').state, 'awaiting')
+  assert.equal(db.get('callFeed/g-7032286394').vmStatus, 'pending')
+  assert.match(tg.calls[0].body.text, /🎙 Розшифровую повідомлення…/)
+  assert.deepEqual({ gcid: steps[0].gcid, phone: steps[0].phone, recordingStatus: steps[0].recordingStatus, line: steps[0].line }, { gcid: '7032286394', phone: '+380505550011', recordingStatus: '', line: '+380679278039' })
+  vmState = VM_DONE
+  const r2 = await feed.tick()
+  assert.equal(r2.edited, 1)
+  const edit = tg.calls.at(-1)
+  assert.equal(edit.method, 'editMessageText')
+  assert.equal(edit.body.message_id, 101)
+  assert.match(edit.body.text, /Суть: Чекає дзвінка/)
+  assert.equal(db.get('callFeed/g-7032286394').state, 'done')
+  // розшифровка так і не прийшла за summaryWaitMin — підсумок без тексту, більше не чекаємо
+  const db2 = memDb({ 'system/telegramCallFeed': { ...FEED, summaryWaitMin: 1 } })
+  const m2 = mount(db2, { list: [REC_VM], extra: { voicemail: { step: async () => ({ status: 'pending' }) } } })
+  await m2.feed.tick()
+  assert.equal(db2.get('callFeed/g-7032286394').state, 'done')
+  assert.match(m2.tg.calls[0].body.text, /⚠️ АТС не віддала запис повідомлення/)
 })
 
 // ---------- початок дзвінка ----------

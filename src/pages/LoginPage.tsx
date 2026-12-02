@@ -14,6 +14,7 @@ import BoatConnection from '@/components/auth/BoatConnection'
 import LanguageSelector from '@/components/common/LanguageSelector'
 import { useAuthStore } from '@/store/authStore'
 import { useBoatStore } from '@/store/boatStore'
+import { takeReturnTo } from '@/utils/returnTo'
 
 interface LoginPageProps {
   connectBoat?: boolean
@@ -31,8 +32,9 @@ export default function LoginPage({ connectBoat = false }: LoginPageProps) {
 
   const handleAuthSuccess = () => {
     // After login/register, navigate to home - ProtectedRoute will handle
-    // waiting for data to load and redirecting to /connect-boat if needed
-    navigate('/')
+    // waiting for data to load and redirecting to /connect-boat if needed.
+    // Прийшли за посиланням (картка клієнта з Telegram тощо) — повертаємо туди.
+    navigate(takeReturnTo() || '/')
   }
 
   const handleBoatConnected = () => {

@@ -13,6 +13,8 @@
 //   3. Резюме ШІ. Розмова з ботом 901 — картка шлюзу callEvents/ai-<gcid> (+ serviceRequests/{id}/calls/ai-<gcid>);
 //      дзвінок із застосунку — callEvents/binotel-<gcid> → serviceRequests/{id}/calls/binotel-<gcid> (binotelCalls.js).
 //      Поки резюме немає — документ 'awaiting', кожен тік перевіряє ще раз (до summaryWaitMin), потім 'done'.
+//      Голосова пошта (VM-SUCCESS) — розшифровка й коротке резюме повідомлення (voicemail.js, voicemails/{gcid});
+//      тиша чи автовідповідь оператора — як пропущений. У рядку клієнта — посилання «картка клієнта» (/client/380…).
 //   4. Група. Налаштування — Firestore system/telegramCallFeed (див. DEFAULT_FEED і normalizeFeedSettings). Прив'язка —
 //      командою власника в самій групі: /callfeed (група; якщо є теми — бот створює «Вхідні» і «Вихідні»),
 //      /callfeed in | out у темі (ця тема для вхідних / вихідних), /callfeed off, /callfeed status. Власник —
@@ -30,6 +32,7 @@ import { normPhone } from './phone.js'
 import { buildCustomerData, pickRequests, DEFAULT_ROUTING } from './binotelWebhook.js'
 import { makeClientLookup } from './clientLookup.js'
 import { verifyFirebaseAdmin } from './adminAuth.js'
+import { makeVoicemail, VM_TERMINAL } from './voicemail.js'
 
 const COLLECTION = 'callFeed'
 const SETTINGS_DOC = ['system', 'telegramCallFeed']
@@ -164,7 +167,7 @@ const realName = (s) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim()
   return t && t.replace(/\D/g, '').length < 7 ? t : ''
 }
-const lineLabel = (line, s) => (line ? s.lineLabels[line] || `лінія ${prettyNational(line)}` : '')
+export const lineLabel = (line, s) => (line ? s.lineLabels[line] || `лінія ${prettyNational(line)}` : '')
 export function internalLabel(internal, employeeName, s) {
   const n = strv(internal).trim()
   if (!n) return ''
@@ -176,9 +179,15 @@ export function internalLabel(internal, employeeName, s) {
 
 // Клієнт для картки: з пошуку (заявки, профіль, замовлення) — як customerData для Binotel; fallbackName — ім'я з
 // customerDataFromOutside статистики Binotel, якщо в нашій базі імені немає.
+// Картка клієнта в порталі (ClientCardPage, бажання власника 2026-12-02: «ссылку на клиента … чтобы я мог кликнуть и
+// увидеть более расширенную информацию»): /client/380XXXXXXXXX.
+export const clientCardUrl = (e164, siteUrl = 'https://my.runferry.com') =>
+  (/^\+380\d{9}$/.test(String(e164 || '')) ? `${String(siteUrl).replace(/\/+$/, '')}/client/${String(e164).slice(1)}` : null)
+
 export function clientInfo({ phone, raw = '', lookup = null, siteUrl = 'https://my.runferry.com', nowMs = Date.now(), cfg = DEFAULT_ROUTING, fallbackName = '' }) {
   const shown = phoneShown(phone || raw)
-  const out = { phone: shown || null, name: null, line: null, url: null, icon: 'ℹ️', serviceRequestId: null }
+  const card = clientCardUrl(normPhone(phone || raw), siteUrl)
+  const out = { phone: shown || null, name: null, line: null, url: null, icon: 'ℹ️', serviceRequestId: null, card }
   if (!shown) return { ...out, name: null, line: 'Прихований номер' }
   if (!lookup) return { ...out, name: realName(fallbackName) || null }
   const e164 = normPhone(phone || raw)
@@ -200,7 +209,7 @@ export function clientInfo({ phone, raw = '', lookup = null, siteUrl = 'https://
 const clientLines = (c) => {
   const lines = []
   const who = c?.name ? `👤 <b>${esc(c.name)}</b>${c.phone ? ` · ${esc(c.phone)}` : ''}` : `👤 ${c?.phone ? esc(c.phone) : 'Прихований номер'}`
-  lines.push(who)
+  lines.push(`${who}${c?.card && c?.phone ? ` · <a href="${escAttr(c.card)}">картка клієнта</a>` : ''}`)
   if (c?.line && c.phone) lines.push(`${c.icon || 'ℹ️'} ${c.url ? `<a href="${escAttr(c.url)}">${esc(c.line)}</a>` : esc(c.line)}`)
   return lines
 }
@@ -249,16 +258,20 @@ export function classifyCall(rec, s = normalizeFeedSettings({})) {
   return { ...base, kind: 'missed' }
 }
 
-const pathLine = (c, s) => {
+// Шлях дзвінка по лініях простим текстом (картка клієнта) і рядком повідомлення.
+export const pathText = (c, s) => {
   const legs = c.legs.filter((l) => l.internal || l.disposition === 'VM' || l.disposition === 'VM-SUCCESS')
-  if (legs.length < 2 && c.kind !== 'missed') return null
-  const parts = legs.map((l) => (l.internal
+  if (legs.length < 2 && c.kind !== 'missed') return ''
+  return legs.map((l) => (l.internal
     ? `${internalLabel(l.internal, l.name, s)} — ${DISP_LEG[l.disposition] || l.disposition.toLowerCase()}${TALK.has(l.disposition) && l.billSec > 0 ? ` ${fmtDur(l.billSec)}` : ''}`
-    : 'голосова пошта'))
-  return parts.length ? `↪️ ${esc(parts.join(' → '))}` : null
+    : 'голосова пошта')).join(' → ')
+}
+const pathLine = (c, s) => {
+  const t = pathText(c, s)
+  return t ? `↪️ ${esc(t)}` : null
 }
 
-function outcomeLine(c, s) {
+export function outcomeLine(c, s) {
   const wait = c.waitSec > 0 ? `чекав ${fmtDur(c.waitSec)}` : ''
   const rings = c.waitSec > 0 ? `гудки ${fmtDur(c.waitSec)}` : ''
   const j = (...a) => a.filter(Boolean).join(' · ')
@@ -276,8 +289,32 @@ function outcomeLine(c, s) {
   return j('Ніхто не відповів', wait)
 }
 
-const ICON = { talk: '✅', answered: '✅', bot: '🤖', voicemail: '📼', 'remote-vm': '❌', 'not-answered': '❌', 'voicemail-empty': '❌', 'greeting-hangup': '❌', missed: '❌' }
+export const ICON = { talk: '✅', answered: '✅', bot: '🤖', voicemail: '📼', 'remote-vm': '❌', 'not-answered': '❌', 'voicemail-empty': '❌', 'greeting-hangup': '❌', missed: '❌' }
 const TAG = { missed: '#пропущений', 'greeting-hangup': '#пропущений', 'voicemail-empty': '#пропущений', voicemail: '#голосова_пошта' }
+
+// Голосова пошта: розшифровка повідомлення (voicemail.js) → рядки картки. vm — документ voicemails/{gcid} або
+// {status:'timeout'} (тік більше не чекає). Без слів (тиша, автовідповідь оператора) — це по суті пропущений дзвінок.
+const VM_TEXT_MAX = 1500
+export const vmSilent = (vm) => !!vm && vm.status === 'empty'
+export function voicemailLines(vm, card = null) {
+  if (!vm) return []
+  const listen = card ? `🎧 Прослухати — <a href="${escAttr(card)}">у картці клієнта</a>` : null
+  if (vm.status === 'pending') return ['🎙 Розшифровую повідомлення…']
+  if (vm.status === 'empty') {
+    return [vm.ai?.kind === 'auto' ? '🔇 Людина нічого не сказала — лише автовідповідь оператора зв’язку' : '🔇 У повідомленні немає слів']
+  }
+  if (vm.status === 'failed') return ['⚠️ Розшифрувати повідомлення не вдалося', listen]
+  if (vm.status === 'no-recording' || vm.status === 'timeout') return ['⚠️ АТС не віддала запис повідомлення']
+  const t = vm.transcript || {}
+  const out = []
+  if (vm.ai?.gist) out.push(`<blockquote>${esc(`Суть: ${vm.ai.gist}${vm.ai.next ? `\nДалі: ${vm.ai.next}` : ''}`)}</blockquote>`)
+  if (t.text) {
+    out.push(`🗒 Дослівно${t.durationSec ? ` (${fmtDur(t.durationSec)})` : ''}:`)
+    out.push(`<blockquote expandable>${esc(clipText(t.text, VM_TEXT_MAX))}</blockquote>`)
+  }
+  out.push(listen)
+  return out
+}
 
 const header = ({ icon, direction, app, atMs, nowMs, line, who, s }) => {
   const title = app ? 'Дзвінок із застосунку' : direction === 'out' ? 'Вихідний' : 'Вхідний'
@@ -420,8 +457,9 @@ export function renderStart({ direction, atMs, nowMs = Date.now(), line, interna
 }
 
 // Підсумок дзвінка: класифікація запису Binotel + клієнт + доповнення (ai — розмова з ботом, app — дзвінок із застосунку).
-export function renderFinal({ rec, c = null, client, history = null, ai = null, app = null, siteUrl = 'https://my.runferry.com', s, nowMs = Date.now() }) {
+export function renderFinal({ rec, c = null, client, history = null, ai = null, app = null, vm = null, siteUrl = 'https://my.runferry.com', s, nowMs = Date.now() }) {
   c = c || classifyCall(rec, s)
+  if (c.kind === 'voicemail' && vmSilent(vm)) c = { ...c, kind: 'voicemail-empty' } // тиша / автовідповідь = пропущений
   const atMs = num(rec?.startTime) * 1000
   const line = normPhone(strv(plainObj(rec?.pbxNumberData).number))
   const base = String(siteUrl).replace(/\/+$/, '')
@@ -458,6 +496,13 @@ export function renderFinal({ rec, c = null, client, history = null, ai = null, 
       tags.push('#передзвонити')
     }
     if (ai.serviceRequestId && ai.hasTranscript) lines.push(`🎧 Розшифровка і запис — ${srLink(ai.serviceRequestId, 'у заявці')}`)
+  }
+  if (vm && (c.kind === 'voicemail' || c.kind === 'voicemail-empty')) {
+    lines.push(...voicemailLines(vm, client?.card || null))
+    if (vm.status === 'done' && vm.ai?.callback) {
+      lines.push('🔁 Потрібен передзвін')
+      tags.push('#передзвонити')
+    }
   }
   if (tags.length) lines.push(tags.join(' '))
   return finalize(lines)
@@ -512,6 +557,10 @@ export function registerCallFeed(app, deps = {}) {
   const tg = deps.telegram || makeTelegram({ token: TOKEN })
   const lookupClient = deps.lookupClient || (adminDb ? makeClientLookup(adminDb) : null)
   let binotel = deps.binotel || null
+  const log0 = deps.log || ((...a) => console.error(...a))
+  // Розшифровка голосової пошти (voicemail.js); у тестах — підробка або null.
+  const voicemail = deps.voicemail !== undefined ? deps.voicemail
+    : adminDb ? makeVoicemail({ adminDb, getBinotel: () => binotel, anthropic: deps.anthropic || null, log: log0 }) : null
   const col = () => adminDb.collection(COLLECTION)
   const settingsRef = () => adminDb.collection(SETTINGS_DOC[0]).doc(SETTINGS_DOC[1])
   const expireAt = () => new Date(now() + TTL_DAYS * 86400000)
@@ -722,10 +771,19 @@ export function registerCallFeed(app, deps = {}) {
       }
       return {}
     }
+    // Голосова пошта: розшифровка повідомлення (один прохід за тік; поки не готово — awaiting).
+    let vmPart = {}
+    if (c.kind === 'voicemail' && voicemail) {
+      const v = await voicemail.step({
+        gcid, phone: normPhone(strv(rec.externalNumber)) || null, at: new Date(num(rec.startTime) * 1000).toISOString(),
+        waitSec: c.waitSec, line: normPhone(strv(plainObj(rec.pbxNumberData).number)) || null, recordingStatus: strv(rec.recordingStatus),
+      })
+      if (v) vmPart = { vm: v, awaiting: !VM_TERMINAL.has(v.status) }
+    }
     const botTalk = c.legs.some((l) => s.botLines.includes(l.internal) && l.billSec > 0) || (c.kind === 'bot')
-    if (!botTalk) return {}
+    if (!botTalk) return vmPart
     const evSnap = await adminDb.collection('callEvents').doc(`ai-${gcid}`).get()
-    if (!evSnap.exists) return { awaiting: true }
+    if (!evSnap.exists) return { ...vmPart, awaiting: true }
     const e = evSnap.data()
     let call = null
     if (e.serviceRequestId) {
@@ -736,7 +794,8 @@ export function registerCallFeed(app, deps = {}) {
     const callback = typeof call?.ai?.callbackStored === 'boolean' ? call.ai.callbackStored : /Далі:\s*Передзвонити/i.test(summary || '')
     return {
       ai: { summary, callback, serviceRequestId: e.serviceRequestId || null, hasTranscript: !!(call?.transcript?.turns?.length) },
-      awaiting: false,
+      ...vmPart,
+      awaiting: !!vmPart.awaiting,
     }
   }
 
@@ -863,6 +922,7 @@ export function registerCallFeed(app, deps = {}) {
     const extra = await enrich(rec, c, s, appFirstLegs)
     const endMs = startMs + (c.waitSec + c.billSec) * 1000
     const finished = !extra.awaiting || nowMs - endMs > s.summaryWaitMin * 60000
+    if (finished && extra.vm && !VM_TERMINAL.has(extra.vm.status)) extra.vm = { ...extra.vm, status: 'timeout' } // більше не чекаємо
 
     let start = null
     if (!d) {
@@ -888,14 +948,15 @@ export function registerCallFeed(app, deps = {}) {
       if (e) { e.closed = true; liveCalls.delete(start.id) } // підсумок пише тік — стан «триває» більше не потрібен
       if (e?.history && !history) history = e.history
     }
-    const text = renderFinal({ rec, c, client, history, ai: extra.ai || null, app: extra.app || null, siteUrl, s, nowMs })
+    const text = renderFinal({ rec, c, client, history, ai: extra.ai || null, app: extra.app || null, vm: extra.vm || null, siteUrl, s, nowMs })
     const hash = sha(text)
     const state = finished ? 'done' : 'awaiting'
     const lockUntil = new Date(nowMs + LOCK_MS).toISOString()
     const common = {
       type: 'call', gcid, direction: c.direction, kind: extra.app ? 'app' : c.kind, disposition: c.disposition,
       at: new Date(startMs).toISOString(), phoneKey: phoneKey(rec.externalNumber), line: line || null,
-      billSec: c.billSec, waitSec: c.waitSec, client, history: history || null, summary: !!(extra.ai?.summary || extra.app?.summary),
+      billSec: c.billSec, waitSec: c.waitSec, client, history: history || null,
+      summary: !!(extra.ai?.summary || extra.app?.summary || extra.vm?.ai?.gist), vmStatus: extra.vm?.status || null,
     }
 
     if (!d) {

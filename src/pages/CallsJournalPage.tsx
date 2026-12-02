@@ -7,10 +7,10 @@
 // З картки дзвінка — «Запросити в чат» (ChatInviteDialog, source='phone'): людина отримує SMS з посиланням на
 // чат з помічником за темою; на картках номера видно вже створені запрошення (chatInvites за телефоном).
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, Link as RouterLink } from 'react-router-dom'
 import {
   Container, Box, Paper, Typography, Button, Alert, CircularProgress, Chip, Stack, TextField, MenuItem,
-  Tabs, Tab, IconButton, Tooltip, Dialog, DialogTitle, DialogContent, DialogActions,
+  Tabs, Tab, IconButton, Tooltip, Dialog, DialogTitle, DialogContent, DialogActions, Link,
 } from '@mui/material'
 import {
   Home as HomeIcon, Refresh as RefreshIcon, Call as CallIcon, CheckCircle as ReviewedIcon,
@@ -350,7 +350,9 @@ export default function CallsJournalPage() {
       <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
         <Typography variant="caption" color="text.secondary">{fmtDT(r.at)}</Typography>
         <Typography variant="subtitle2" sx={{ flexGrow: 1 }}>
-          {r.clientName || '—'} · {r.phone || '—'}
+          {r.clientName || '—'} · {canonicalPhone(r.phone).startsWith('+380')
+            ? <Link component={RouterLink} to={`/client/${canonicalPhone(r.phone).slice(1)}`} underline="hover" title="Картка клієнта">{r.phone}</Link>
+            : r.phone || '—'}
         </Typography>
         {r.event?.direction === 'outgoing' && <Chip size="small" variant="outlined" color="info" label="вихідний" />}
         {r.event?.employee && <Chip size="small" variant="outlined" label={r.event.employee} />}

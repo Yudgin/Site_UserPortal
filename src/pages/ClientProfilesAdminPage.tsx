@@ -77,7 +77,8 @@ export default function ClientProfilesAdminPage() {
                 </TableHead>
                 <TableBody>
                   {filtered.map((p) => (
-                    <TableRow key={p.id} hover>
+                    <TableRow key={p.id} hover sx={{ cursor: 'pointer' }} title="Відкрити картку клієнта"
+                      onClick={() => navigate(`/client/${String(p.phone || p.id).replace(/\D/g, '')}`)}>
                       <TableCell sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatPhone(p.phone)}</TableCell>
                       <TableCell>{p.name || '—'}</TableCell>
                       <TableCell>{p.email || '—'}</TableCell>

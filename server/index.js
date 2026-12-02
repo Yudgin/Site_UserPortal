@@ -31,6 +31,7 @@ import { registerFmcCalls } from './fmcCalls.js'
 import { registerBinotelCalls } from './binotelCalls.js'
 import { registerBinotelWebhook } from './binotelWebhook.js'
 import { registerCallFeed } from './callFeed.js'
+import { registerClientCard } from './clientCard.js'
 import { registerIncomingRefresh } from './incomingRefresh.js'
 import { registerOnecSync } from './onecSync.js'
 import { registerNpAccount } from './novaPoshtaAccount.js'
@@ -1242,7 +1243,7 @@ const messengerDeps = { adminDb, anthropic, AI_MODEL, CHAT_SYSTEM: MESSENGER_SYS
 // Журнал дзвінків у закриту Telegram-групу сотрудників тим самим ботом (§41): початок — з приймача Binotel, підсумок —
 // POST /api/telegram/call-feed/tick (Cloud Scheduler щохвилини, x-admin-token). Групу прив'язує власник командою /callfeed;
 // повідомлення груп клієнтський бот віддає лише сюди (ІІ у групах не відповідає).
-const callFeed = registerCallFeed(app, { adminDb, siteUrl: SITE_URL })
+const callFeed = registerCallFeed(app, { adminDb, siteUrl: SITE_URL, anthropic })
 registerTelegramBot(app, { ...messengerDeps, onGroupMessage: callFeed.onGroupMessage })
 registerViberBot(app, messengerDeps)
 // Ответ менеджера из веб-инбокса → доставка в канал + возврат бота при упоминании.
@@ -1301,12 +1302,16 @@ registerCalls(app, { adminDb })
 // Дзвінки з застосунку сервісу через АТС: основна — Binotel (BINOTEL_KEY/SECRET; запис → розшифровка →
 // резюме до заявки), запасна — Київстар FMC (KYIVSTAR_FMC_*). Обидві відповідають на той самий
 // POST /api/calls/originate, тому реєструємо лише одну: Binotel, якщо налаштована.
+let binotelQueue = null
 if (process.env.BINOTEL_KEY && process.env.BINOTEL_SECRET) {
-  // Черга запитів до API Binotel — спільна з журналом дзвінків у Telegram (callFeed).
-  callFeed.setBinotel(registerBinotelCalls(app, { adminDb, anthropic }).binotel)
+  // Черга запитів до API Binotel — спільна з журналом дзвінків у Telegram (callFeed) і карткою клієнта.
+  binotelQueue = registerBinotelCalls(app, { adminDb, anthropic }).binotel
+  callFeed.setBinotel(binotelQueue)
 } else {
   registerFmcCalls(app, { adminDb })
 }
+// Картка клієнта (/client/380…, посилання з журналу дзвінків у Telegram): POST /api/clients/card, GET /api/clients/recording/:gcid.
+registerClientCard(app, { adminDb, siteUrl: SITE_URL, getBinotel: () => binotelQueue, loadFeedSettings: () => callFeed.loadSettings() })
 // Вебхуки АТС Binotel: POST /api/binotel/call-settings (apiCallSettings — сейчас через 1С-прокси, потом
 // напрямую). Ответ {customerData, routeData} по нашей базе; маршрутизацию переключает Firestore
 // system/binotelRouting. Токен BINOTEL_WEBHOOK_TOKEN (Secret Manager binotel-webhook-token).

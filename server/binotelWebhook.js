@@ -70,11 +70,11 @@ export const NAME_MAX = 43 // Binotel: довше обрізає плагін/т
 export const DESC_MAX = 70
 
 // Підписи для картки дзвінка (укр.) — дзеркало src/types/serviceRequest.ts
-const STAGE_UK = {
+export const STAGE_UK = {
   received: 'Отримано', diagnosed: 'Діагностовано', waiting_parts: 'Чекаємо запчастини',
   repaired: 'Відремонтовано', packed: 'Запаковано', shipped: 'Відправлено', handed_over: 'Видано клієнту',
 }
-const STATUS_UK = {
+export const STATUS_UK = {
   new: 'Нова', diagnostics: 'Діагностика', offered: 'Запропоновано', approved: 'Погоджено',
   in_work: 'В роботі', done: 'Виконано', cancelled: 'Скасовано',
 }

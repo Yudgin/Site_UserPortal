@@ -1,9 +1,10 @@
-import React from 'react'
-import { Routes, Route, Navigate } from 'react-router-dom'
+import React, { useEffect } from 'react'
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { Box, CircularProgress } from '@mui/material'
 import { useAuthStore } from '@/store/authStore'
 import { useBoatStore } from '@/store/boatStore'
 import { useAccess } from '@/store/accessStore'
+import { rememberReturnTo, peekReturnTo, clearReturnToIf } from '@/utils/returnTo'
 import LoginPage from '@/pages/LoginPage'
 import RegisterPage from '@/pages/RegisterPage'
 import DashboardPage from '@/pages/DashboardPage'
@@ -32,6 +33,7 @@ import PublicPriceListPage from '@/pages/PublicPriceListPage'
 import KnowledgeArticlePage from '@/pages/KnowledgeArticlePage'
 import ClientsAdminPage from '@/pages/ClientsAdminPage'
 import ClientProfilesAdminPage from '@/pages/ClientProfilesAdminPage'
+import ClientCardPage from '@/pages/ClientCardPage'
 import ComplaintsAdminPage from '@/pages/ComplaintsAdminPage'
 import TasksAdminPage from '@/pages/TasksAdminPage'
 import ActualEstimateEditorPage from '@/pages/ActualEstimateEditorPage'
@@ -117,9 +119,9 @@ const AuthRoute = ({ children }: ProtectedRouteProps) => {
   const { user } = useAuthStore()
   const { boats, isSynced } = useBoatStore()
 
-  // Only redirect if fully loaded and has boats
+  // Only redirect if fully loaded and has boats (або туди, звідки прийшли до входу — посилання з Telegram)
   if (user && isSynced && boats.length > 0) {
-    return <Navigate to="/" replace />
+    return <Navigate to={peekReturnTo() || '/'} replace />
   }
 
   return <>{children}</>
@@ -128,8 +130,12 @@ const AuthRoute = ({ children }: ProtectedRouteProps) => {
 // Route that requires auth but not boat connection
 const AuthenticatedRoute = ({ children }: ProtectedRouteProps) => {
   const { user } = useAuthStore()
+  const location = useLocation()
+  const here = location.pathname + location.search
+  useEffect(() => { if (user) clearReturnToIf(here) }, [user, here])
 
   if (!user) {
+    rememberReturnTo(here) // після входу — назад сюди (посилання на картку клієнта з Telegram тощо)
     return <Navigate to="/login" replace />
   }
 
@@ -339,6 +345,16 @@ export const AppRoutes = () => {
         element={
           <AuthenticatedRoute>
             <ClientsAdminPage />
+          </AuthenticatedRoute>
+        }
+      />
+
+      {/* Картка клієнта за телефоном (посилання з журналу дзвінків у Telegram) - власник і оператор (гейт усередині) */}
+      <Route
+        path="/client/:phone"
+        element={
+          <AuthenticatedRoute>
+            <ClientCardPage />
           </AuthenticatedRoute>
         }
       />
