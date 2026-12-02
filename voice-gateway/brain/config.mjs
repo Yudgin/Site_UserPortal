@@ -195,7 +195,11 @@ function hoursOf(spec) {
 
 export function loadConfig(env = process.env) {
   const sipServer = env.VG_SIP_SERVER || 'sip14.binotel.com'
-  const allowed = list(env.VG_ALLOWED_CALLERS)
+  // VG_ALLOW_ALL=1 або «*» у VG_ALLOWED_CALLERS — приймати всі зовнішні дзвінки (рішення власника 2026-12-02); список
+  // лишається для тестових номерів (повний номер у журналі, пробні обговорення)
+  const allowedRaw = list(env.VG_ALLOWED_CALLERS)
+  const allowAll = bool(env.VG_ALLOW_ALL, false) || allowedRaw.includes('*')
+  const allowed = allowedRaw.filter((x) => x !== '*')
   const managerUri = extUri(env.VG_MANAGER || '907', sipServer)
   const noAnswer = String(env.VG_NO_ANSWER_MODE || '').trim().toLowerCase()
   const dsSource = String(env.VG_DS_SOURCE || '').trim().toLowerCase()
@@ -221,6 +225,7 @@ export function loadConfig(env = process.env) {
     fallbackMode: String(env.VG_FALLBACK_MODE || '').trim().toLowerCase() === 'blind' ? 'blind' : 'consult',
     // Кого пропускаємо: лише ці номери (E.164) + внутрішні (тризначні без X-BINOTEL-GCID; якщо задано
     // VG_ALLOWED_INTERNAL — лише ці лінії); решті — 486
+    allowAll, // усі зовнішні дзвінки (зі сценарію Binotel, з GCID); внутрішні — за правилами allowedInternal
     allowedCallers: allowed, // порожньо → усі зовнішні дзвінки відхиляються (486), номери лише з VG_ALLOWED_CALLERS або --allow
     allowedInternal: list(env.VG_ALLOWED_INTERNAL),
     // Менеджер не взяв / зайнятий / натиснув 2 / не натиснув 1 / поклав до переведення (повтори вичерпано):

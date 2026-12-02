@@ -166,7 +166,9 @@ export function isAllowed(number, allowedCallers = [], { gcid = null, allowedInt
   const p = strictPhone(n)
   return !!p && (allowedCallers || []).map((x) => strictPhone(x)).includes(p)
 }
+// allowAll (VG_ALLOW_ALL) — будь-який зовнішній дзвінок; номер у журналі все одно маскуємо (не тестовий)
 export const callerAllowed = (incoming, config) =>
+  (config.allowAll === true && !isInternal(String(incoming?.number ?? '').trim(), incoming?.gcid ?? null)) ||
   isAllowed(incoming?.number, config.allowedCallers, { gcid: incoming?.gcid ?? null, allowedInternal: config.allowedInternal || [] })
 
 // Список менеджерів конфігурації; немає — лише лінія менеджера з managerUri
