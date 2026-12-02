@@ -19,7 +19,7 @@ import { transcribeAudio } from './stt.js'
 export const VOICEMAILS = 'voicemails'
 export const VM_TERMINAL = new Set(['done', 'empty', 'failed', 'no-recording'])
 const MAX_ATTEMPTS = 4
-const LOCK_MS = 3 * 60000 // довше за найдовший крок (черга Binotel + завантаження + розпізнавання + резюме)
+const LOCK_MS = 5 * 60000 // довше за найдовший прохід (черга Binotel 20 с + завантаження 60 с + розпізнавання 60 с + резюме 2 × 45 с)
 const RECORDING_WAIT_MS = 60 * 60000 // скільки чекати, поки АТС викладе запис
 const MAX_BYTES = 15 * 1024 * 1024
 const MIN_WORDS = 2 // менше слів — «порожньо», без резюме
@@ -85,7 +85,7 @@ export function makeVoicemail(deps = {}) {
       output_config: { effort: 'low', format: { type: 'json_schema', schema: AI_SCHEMA } },
       system: AI_SYSTEM,
       messages: [{ role: 'user', content: `Голосове повідомлення (${Math.round(durationSec || 0)} с):\n"""\n${text}\n"""` }],
-    }, { timeout: 60000 })
+    }, { timeout: 45000, maxRetries: 1 })
     if (message.stop_reason === 'refusal') return null
     const raw = (message.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('')
     let j

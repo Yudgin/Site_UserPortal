@@ -128,7 +128,7 @@ export default function ClientCardPage() {
   }
   const loadHistory = async () => {
     setHistLoading(true)
-    const r = await serviceApi.getRepairHistory(phone)
+    const r = await serviceApi.getRepairHistory(card?.phone || phone) // 1С чекає 380XXXXXXXXX — беремо канонічний номер із картки
     setHist(r.success && r.data ? r.data : [])
     setHistLoading(false)
   }
