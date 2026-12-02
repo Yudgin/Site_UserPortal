@@ -635,6 +635,10 @@ test('правила розмови з живого дзвінка 02.12: у к�
   assert.match(CALL_STYLE_RULES, /спершу виклич get_request_status/)
   assert.match(CALL_STYLE_RULES, /ніколи не кажи йому «зателефонуйте на гарячу лінію»/)
   assert.match(CALL_STYLE_RULES, /не більше за раз/)
+  assert.match(CALL_STYLE_RULES, /не вгадуй тему й не пропонуй навмання варіантів/)
+  assert.match(CALL_STYLE_RULES, /дропшипінг.*це нам цікаво, а не чужа тема/)
+  assert.match(CALL_STYLE_RULES, /topic purchase/)
+  assert.match(CALL_STYLE_RULES, /не прощайся знову: мовчки виклич end_call/)
   // з базою зарядки обидва блоки, правила розмови — першими
   const k = buildInstructions({ kind: 'first', v2: true, transferAllowed: true, greeting: 'brand', kb: ['charging'] })
   assert.ok(k.indexOf(CALL_STYLE_RULES) < k.indexOf(KB_CHARGING_RULES))

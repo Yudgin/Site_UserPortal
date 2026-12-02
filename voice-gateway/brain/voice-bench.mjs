@@ -5,7 +5,8 @@
 // Ключ — Secret Manager (як у ai-setup-elevenlabs.mjs), не друкується. Розмови витрачають хвилини тарифу ElevenLabs.
 //   node voice-gateway/brain/voice-bench.mjs --questions q.json --out results.json [--agent-file <ai-elevenlabs.json>]
 //        [--audio-dir <кеш звуку питань>] [--kb charging] [--label before] [--only C1,C2] [--repeat 3]
-// q.json: [{ "id": "C1", "text": "…", "expect": "що має зробити бот" }] або { "turns": ["…", "…"] } — кілька реплік. Тестового агента — окремим VG_DATA_DIR і
+// q.json: [{ "id": "C1", "text": "…", "expect": "що має зробити бот" }] або { "turns": ["…", { "text": "…", "bargeInMs": 1200 }] } — кілька
+// реплік; bargeInMs — клієнт перебиває: говорить через стільки мс після першого звуку відповіді, не чекаючи її кінця. Тестового агента — окремим VG_DATA_DIR і
 // VG_AI_EL_NAME через ai-setup-elevenlabs.mjs, щоб не займати місця робочого агента (у нього межа одночасних розмов).
 import fs from 'node:fs'
 import path from 'node:path'
@@ -55,8 +56,9 @@ async function main() {
     return buf
   }
 
-  // Розмова з кількох реплик клієнта: наступну кажемо, коли відповідь ШІ «догра» в реальному часі (байти / 16 на мс)
-  function converse(pcms) {
+  // Розмова з кількох реплик клієнта: наступну кажемо, коли відповідь ШІ «догра» в реальному часі (байти / 16 на мс),
+  // або раніше — через bargeInMs після першого звуку відповіді (клієнт перебиває)
+  function converse(items) {
     return new Promise(async (resolve) => {
       const res = { heard: [], agent: [], tools: [], turns: [], conv: null, ttfa: null, err: null }
       let ws
@@ -114,14 +116,16 @@ async function main() {
         // (друга частина відповіді після інструмента, виклик «після фрази»), після інформаційного інструмента без нового
         // звуку — 12 с; 30 с без звуку — кінець у будь-якому разі
         const replyOver = phase === 'reply' && ((played(now) && now - Math.max(lastAudio, playEnd()) > (answered ? 2500 : 5000) && (!toolWait || now - toolWait > 12000)) || now - lastAudio > 30000)
-        if ((phase === 'greeting' && played(now)) || (replyOver && turn + 1 < pcms.length)) {
+        const next = items[turn + 1]
+        const bargeIn = phase === 'reply' && next?.bargeInMs != null && spanFirst && now - spanFirst >= next.bargeInMs
+        if ((phase === 'greeting' && played(now)) || ((replyOver || bargeIn) && turn + 1 < items.length)) {
           turn += 1; answered = false
           res.turns.push({ heard: [], agent: [], tools: [], ttfa: null })
           phase = 'speaking'
-          for (let i = 0; i < pcms[turn].length; i += CHUNK) { send(pcms[turn].subarray(i, i + CHUNK)); await sleep(100) }
+          for (let i = 0; i < items[turn].pcm.length; i += CHUNK) { send(items[turn].pcm.subarray(i, i + CHUNK)); await sleep(100) }
           speakEnd = Date.now(); spanFirst = 0; spanBytes = 0; phase = 'waiting'
         } else if (replyOver) done()
-        else if (now - t0 > 30000 + 30000 * pcms.length) { res.err = res.err || 'timeout'; done() }
+        else if (now - t0 > 30000 + 30000 * items.length) { res.err = res.err || 'timeout'; done() }
       }, 100)
     })
   }
@@ -152,12 +156,13 @@ async function main() {
   const results = []
   for (const q of questions) {
     if (only && !only.has(q.id)) continue
-    const texts = Array.isArray(q.turns) ? q.turns : [q.text]
-    const pcms = []
-    for (const t of texts) pcms.push(await utteranceAudio(t))
+    const specs = (Array.isArray(q.turns) ? q.turns : [q.text]).map((t) => (typeof t === 'string' ? { text: t } : t))
+    const texts = specs.map((t) => (t.bargeInMs != null ? `${t.text} [перебиває через ${t.bargeInMs} мс]` : t.text))
+    const items = []
+    for (const t of specs) items.push({ pcm: await utteranceAudio(t.text), bargeInMs: t.bargeInMs ?? null })
     for (let k = 0; k < repeat; k++) {
       const id = repeat > 1 ? `${q.id}#${k + 1}` : q.id
-      const r = await converse(pcms)
+      const r = await converse(items)
       results.push({ label, id, question: texts.join(' → '), expect: q.expect || null, ...r })
       process.stdout.write(`${JSON.stringify({ label, id, ttfa: r.ttfa, heard: r.heard.join(' | '), tools: r.tools, agent: r.agent.join(' ').slice(0, 300), err: r.err })}\n`)
       await sleep(2000)
