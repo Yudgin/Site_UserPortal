@@ -282,17 +282,47 @@ test('ШІ: transfer_to_manager, одразу за ним end_call (жива п�
   }
 })
 
-test('ШІ: клієнт перебив прощальну фразу — дію скасовано (модель відповість знову)', async (t) => {
-  const { p, events } = await setup(t)
+// Рішення власника 2026-12-02 (дзвінок 7033777910): перебите прощання більше не скасовує відбій — інакше ШІ прощався тричі
+test('ШІ: клієнт перебив прощальну фразу — дзвінок однаково завершено через 2 с, нова відповідь моделі не грає', async (t) => {
+  const { p, events, eng } = await setup(t)
   p.emit('ready')
   p.emit('response_started', {})
   p.emit('audio', { data: tone(8000, 1.5), itemId: 'bye' })
   p.emit('tool_call', { callId: 'e1', name: 'end_call', args: {} })
   p.emit('response_done', {})
   await sleep(300)
+  const bargedAt = Date.now()
   p.emit('speech_started')
-  await sleep(1600)
-  assert.equal(events.ends.length, 0, 'дзвінок не завершено')
+  await until(() => eng.frames.includes('C'), 1000, 'C у рушії')
+  await sleep(200)
+  // модель відповідає на «до побачення» клієнта ще одним прощанням і end_call — звук не грає, end_call лише підтверджено
+  p.emit('response_started', {})
+  p.emit('audio', { data: tone(8000, 1), itemId: 'bye2' })
+  p.emit('tool_call', { callId: 'e2', name: 'end_call', args: {} })
+  await sleep(400)
+  assert.equal(events.ends.length, 0, 'ще не завершено — чекаємо 2 с')
+  await until(() => events.ends.length === 1, 3000, 'завершено після перебитого прощання')
+  const waited = Date.now() - bargedAt
+  assert.equal(events.ends[0].reason, 'tool')
+  assert.equal(events.ends[0].action, 'end')
+  assert.ok(waited >= 1800 && waited < 3000, `завершено через ${waited} мс після перебивання`)
+  assert.ok(events.logs.some((l) => /перебил прощание/.test(l)))
+  const afterClear = eng.frames.slice(eng.frames.lastIndexOf('C') + 1)
+  assert.ok(!afterClear.includes('A'), `після скидання звук моделі не грав: ${afterClear.join('')}`)
+  assert.ok(p.calls.some((c) => c[0] === 'toolResult' && c[1].callId === 'e2' && c[1].continue === false), 'повторний end_call підтверджено')
+})
+
+test('ШІ: клієнт перебив «з’єдную» перед transfer — з’єднання скасовано, модель відповість знову', async (t) => {
+  const { p, events } = await setup(t)
+  p.emit('ready')
+  p.emit('response_started', {})
+  p.emit('audio', { data: tone(8000, 1.5), itemId: 'conn' })
+  p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
+  p.emit('response_done', {})
+  await sleep(300)
+  p.emit('speech_started')
+  await sleep(2600)
+  assert.equal(events.ends.length, 0, 'дзвінок не завершено й не з’єднано')
 })
 
 test('ШІ: провайдер закрився / фатальна помилка → onEnd ai_error; рушій закрив сокет → engine_closed', async (t) => {

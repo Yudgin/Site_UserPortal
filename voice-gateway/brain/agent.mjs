@@ -23,6 +23,9 @@ const ACTION_WAIT_MS = 15000 // фраза перед дією не закінч
 // Після інструмента дії: стільки без нового звуку моделі (і без відповіді, що триває) — фразу вважаємо надісланою
 // повністю й ставимо мітку. Звук фрази може прийти й після виклику інструмента, тож мітку одразу не ставимо.
 const ACTION_SETTLE_MS = 1500
+// Клієнт перебив прощання перед end_call (сам прощається): дзвінок однаково завершуємо через стільки, нову відповідь
+// моделі не граємо — рішення власника 2026-12-02 (дзвінок 7033777910: ШІ прощався тричі, бо перебивання скасовувало відбій)
+const END_BARGE_MS = 2000
 const EARLY_AUDIO_MAX_MS = 30000 // звук моделі до під'єднання рушія (привітання) — тримаємо не більше
 // Проста VAD на голосі співрозмовника (звук рушія): гучних кадрів (RMS вище порога) набралось у вікні стільки — він
 // говорить, відлік тиші заново. Відлік перезапускаємо не частіше за VAD_THROTTLE_MS.
@@ -172,6 +175,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
 
   function onModelAudio({ data, itemId }) {
     if (ended) return
+    if (pendingAction?.barged) return // прощання перебили — дзвінок завершується, нову відповідь моделі не граємо
     const pcm = toOut(data)
     if (!pcm.length) return
     // Чекаємо, поки фраза перед дією прийде вся: кожен шматок звуку моделі — вікно ACTION_SETTLE_MS заново
@@ -203,7 +207,15 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     responding = false
     if (truncate) turns.push({ speaker: 'client', start: now(), end: null, text: '', pending: true })
     if (!conn || conn.closed) return
-    if (pendingAction) {
+    if (pendingAction?.action === 'end') {
+      if (!pendingAction.barged) {
+        log('ИИ: клиент перебил прощание — разговор всё равно завершаю через 2 с')
+        pendingAction.barged = true
+        pendingAction.markId = null
+        cancel('settle')
+        later('action', END_BARGE_MS, () => fireAction('barged'))
+      }
+    } else if (pendingAction) {
       log('ИИ: клиент перебил фразу перед действием — действие отменено, модель ответит снова')
       cancel('action')
       cancel('settle')
@@ -245,6 +257,12 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     toolCalls.push({ name, at: started, ok: accepted, ms: now() - started })
     if (ended) return
     const action = AFTER_SPEECH[name]
+    if (action === 'end' && accepted && pendingAction?.barged) {
+      // Прощання вже перебили й дзвінок завершується (END_BARGE_MS): повторний end_call лише підтверджуємо
+      toolCalls[toolCalls.length - 1].ignored = 'end_pending'
+      safe('tool_result', () => p.toolResult({ callId, name, output, continue: false }))
+      return
+    }
     if (action && accepted && pendingAction?.action === 'transfer' && action === 'end') {
       // З'єднання важливіше за відбій: модель буває, що одразу після transfer_to_manager викликає ще й end_call (жива
       // проба 17.10 — клієнт попросив менеджера, а дзвінок поклали). end_call лише підтверджуємо, з'єднання лишається

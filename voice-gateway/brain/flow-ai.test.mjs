@@ -1524,7 +1524,7 @@ test('повторна сесія ШІ — за фактами: менеджер
     const s2 = h.ai.sessions[1]
     assert.deepEqual([s2.opts.kind, s2.opts.failedBy, s2.opts.afterHours], ['transfer_failed', 'dial', false])
     // AI-TRANSFER-FAILED [запитання ще немає], днём короткий: без «пропущений дзвінок» і «він» (черновик 5а)
-    assert.ok(firstMessageFor(s2.opts).endsWith('З’єднати не вдалося — вам передзвонять. Що передати? Вам передзвонять протягом восьми робочих годин.'))
+    assert.ok(firstMessageFor(s2.opts).endsWith('З’єднати не вдалося. Що передати менеджеру? Вам передзвонять протягом восьми робочих годин.'))
   }
 })
 
@@ -2273,7 +2273,7 @@ test('старий режим (VG_NO_ANSWER_MODE=ai): перша фраза ШІ
   const h = harness()
   const s = await toAi(h)
   const fm = firstMessageFor(s.opts)
-  assert.equal(fm, 'Вітаємо! Це віртуальний помічник компанії Runferry. Ми записуємо розмову, щоб опрацювати звернення й контролювати якість. Я — штучний інтелект, а не людина. З’єднати не вдалося — вам передзвонять. Що передати? Вам передзвонять протягом восьми робочих годин.')
+  assert.equal(fm, 'Вітаємо! Це віртуальний помічник компанії Runferry. Ми записуємо розмову, щоб опрацювати звернення й контролювати якість. Я — штучний інтелект, а не людина. З’єднати не вдалося. Що передати менеджеру? Вам передзвонять протягом восьми робочих годин.')
   const n = harness({ start: NIGHT })
   await answered(n)
   await n.clock.advance(2000)
@@ -2614,7 +2614,7 @@ test('VG_GREETING=brand у старому режимі (VG_NO_ANSWER_MODE=ai): �
   const h = harness({ config: { greetingMode: 'brand' } })
   const s = await toAi(h)
   assert.equal(s.opts.greeting, 'brand')
-  assert.equal(firstMessageFor(s.opts), `З’єднати не вдалося — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor(s.opts), `З’єднати не вдалося. Що передати менеджеру? ${CALLBACK_PROMISE}`)
   assert.ok(buildInstructions(s.opts).includes(HONEST_AI_RULE))
   s.end({ reason: 'tool', action: 'end' })
   assert.equal(h.journal[0].greeting, 'brand')

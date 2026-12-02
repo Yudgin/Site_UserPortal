@@ -44,7 +44,7 @@ test('інструкції: українська, заборони приват�
     assert.match(t, /штучний інтелект/)
     assert.doesNotMatch(t, /Розмова записується|розмова записується|Вам відповідає/)
   }
-  assert.match(firstMessageFor({ kind: 'transfer_failed' }), /вам передзвонять/)
+  assert.match(firstMessageFor({ kind: 'transfer_failed' }), /Вам передзвонять/)
   const a = buildInstructions({ kind: 'busy', transferAllowed: true, category: 'openRequest' })
   assert.match(a, /завжди відповідай українською/)
   assert.match(a, /transfer_to_manager/)
@@ -344,7 +344,8 @@ test('повторна сесія після приєднаного менедж
   }
   // недозвон — AI-TRANSFER-FAILED в обох режимах (без «Ваш дзвінок записано» і «пропущений дзвінок»)
   assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: false, announced: true }), `${speakable(AI_TEXTS.transferFailedNone.short)} ${CALLBACK_PROMISE}`)
-  assert.match(firstMessageFor({ kind: 'transfer_failed', v2: true, announced: true }), /^З’єднати не вдалося — вам передзвонять/)
+  // текст власника 2026-12-02 (дзвінок 7033777910): без подвійного «вам передзвонять»
+  assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, announced: true }), 'З’єднати не вдалося. Що передати менеджеру? Вам передзвонять протягом восьми робочих годин.')
   const initial = firstMessageFor({ kind: 'transfer_failed', v2: true })
   assert.match(initial, /^Вітаємо! Це віртуальний помічник компанії Runferry\. Ми записуємо розмову, щоб опрацювати/)
   assert.match(initial, /штучний інтелект/)
@@ -488,7 +489,7 @@ test('VG_GREETING=brand: перша фраза — удень дослівно �
   assert.equal(firstMessageFor({ kind: 'discussion_after_hours', v2: true, afterHours: true, greeting: 'brand' }), `${BRAND_HELLO} ${tailOf(AI_TEXTS.dsAfterHours.full)} ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'discussion_failed', v2: true, greeting: 'brand' }), `Вам передзвонять — що передати менеджеру? ${CALLBACK_PROMISE}`)
   // старий режим після 04 і невдалого набору; повторна сесія — без «Вам відповідає…», без привітання
-  assert.equal(firstMessageFor({ kind: 'busy', greeting: 'brand' }), `З’єднати не вдалося — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
+  assert.equal(firstMessageFor({ kind: 'busy', greeting: 'brand' }), `З’єднати не вдалося. Що передати менеджеру? ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'busy', afterHours: true, greeting: 'brand' }), `На жаль, з’єднати вас з оператором не вдалося. Ми вже повідомили про ваш дзвінок — вам передзвонять. Що передати? ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, note: { question: 'Де?' }, greeting: 'brand' }), `З’єднати не вдалося — я передам ваше запитання, і вам передзвонять. ${CALLBACK_PROMISE}`)
   assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, failedBy: 'join', greeting: 'brand' }), `${speakable(TRANSFER_FAILED_JOIN.none)} ${CALLBACK_PROMISE}`)
@@ -635,8 +636,10 @@ test('правила розмови з живого дзвінка 02.12: у к�
   assert.match(CALL_STYLE_RULES, /спершу виклич get_request_status/)
   assert.match(CALL_STYLE_RULES, /ніколи не кажи йому «зателефонуйте на гарячу лінію»/)
   assert.match(CALL_STYLE_RULES, /не більше за раз/)
-  assert.match(CALL_STYLE_RULES, /не вгадуй тему й не пропонуй навмання варіантів/)
-  assert.match(CALL_STYLE_RULES, /дропшипінг.*це нам цікаво, а не чужа тема/)
+  assert.match(CALL_STYLE_RULES, /перепитай один раз і подумай, на яке звичайне слово воно схоже/)
+  assert.match(CALL_STYLE_RULES, /не пропонуй навмання деталей кораблика/)
+  assert.match(CALL_STYLE_RULES, /«Так, ми співпрацюємо з магазинами — запишу ваше запитання, менеджер передзвонить»/)
+  assert.match(CALL_STYLE_RULES, /ніколи не кажи, що це «не є темою»/)
   assert.match(CALL_STYLE_RULES, /topic purchase/)
   assert.match(CALL_STYLE_RULES, /не прощайся знову: мовчки виклич end_call/)
   // з базою зарядки обидва блоки, правила розмови — першими
