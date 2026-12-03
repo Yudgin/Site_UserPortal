@@ -905,3 +905,35 @@ test('VG_ALLOW_ALL: шлюз бере всіх, але номер не тест�
   await answered(t)
   assert.equal(t.plays().at(-1).file, '/p/79.wav', 'тестовий номер — меню')
 })
+
+// Бойова схема VPS (2026-12-03): VG_MANAGER — мобільний власника, VG_MANAGERS=906=<той самий мобільний>, і цей самий номер
+// — черговий у VG_DUTY. Набираємо сам мобільний (URI лінії менеджера), ліміти й «зайнятий» рахуються під ключем групи
+// (906); дзвінок із цього мобільного на лінію вночі — 486 (зовнішній номер менеджера), а не нічне меню.
+test('черговий = мобільний із VG_MANAGER у групі 906: набір на сам мобільний, ліміти під ключем 906; дзвінок із нього на лінію — 486', async () => {
+  const h = harness({ config: { managerUri: DUTY_URI, managers: resolveManagers('906=0500000002', DUTY_URI), afterHoursMenu: 'test', allowAll: true } })
+  await toDuty(h) // набір — на DUTY_URI (= лінія менеджера)
+  await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+  await h.ev({ ev: 'state', call: 2, state: 'CONFIRMED', code: 200 })
+  await h.ev({ ev: 'media', call: 2, active: true })
+  await h.clock.advance(8000)
+  await h.ev({ ev: 'record_done', call: 1, file: '/data/duty-rec/2026-10-16/rec.wav', sec: 8, reason: 'stop', final: true })
+  await h.clock.flush()
+  assert.equal(h.plays(2).at(-1).tag, 'card')
+  await h.ev({ ev: 'play_done', call: 2, tag: 'card' })
+  await h.clock.advance(700)
+  await h.ev({ ev: 'dtmf', call: 2, digit: '1', method: 'rfc2833' })
+  assert.deepEqual(h.cmds.at(-1), { cmd: 'xfer_replaces', call: 1, dest: 2 })
+  await h.ev({ ev: 'xfer', call: 1, code: 200, final: true })
+  await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+  await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 200 })
+  const e = h.journal[0]
+  assert.equal(e.outcome, 'connected')
+  assert.ok(!JSON.stringify(e).includes('0500000002'), 'мобільний чергового в журналі — маскою')
+  assert.deepEqual(h.dutyLimits.dutyCheck('906'), { ok: false, why: 'busy' }, 'черговий «зайнятий» — під ключем групи 906')
+  assert.deepEqual(h.dutyLimits.dutyCheck('+380500000002'), { ok: true, why: null }, 'під самим номером лімітів немає')
+  // той самий мобільний дзвонить на лінію (зі сценарію Binotel, з GCID): менеджер зовні без VG_MANAGERS_EXTERNAL — 486
+  await h.ev({ ...INCOMING, call: 7, from: 'sip:0500000002@45.91.130.64', number: '0500000002', gcid: '6929148399' })
+  assert.deepEqual(h.cmds.at(-1), { cmd: 'hangup', call: 7, code: 486 })
+  const r = h.journal.at(-1)
+  assert.deepEqual([r.kind, r.outcome, r.reason, r.number], ['callback', 'rejected', 'manager_external', '…0002'])
+})
