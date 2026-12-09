@@ -1049,13 +1049,17 @@ export function registerDeskPhone(app, deps = {}) {
     const sw = gw.switches && typeof gw.switches === 'object' ? gw.switches : {}
     const phone = ps && ps.exists ? ps.data() : null
     const bot = botState(routingDoc)
+    // readsSwitches пише сам шлюз (договір із сесією шлюзу 2026-12-09): при старті — що вміє (лише те, що налаштовано в env),
+    // при штатній зупинці — []. gatewayAt — коли шлюз його записав.
+    const NOT_SET = { forwardToMobile: 'Шлюз 901 не налаштований на переадресацію (немає мобільного й 906)', afterHoursMenu: 'Нічне меню в шлюзі ще не готове (немає чергового, T-259)', ownerDnd: 'Шлюз 901 не налаштований' }
+    const whyNot = (key) => (!gw.gatewayAt ? 'Чекає оновлення шлюзу 901' : !reads.length ? 'Шлюз 901 зупинено' : NOT_SET[key])
     const gwItem = (id, onText, offText) => {
       const key = SWITCHES[id].gw
       const v = sw[key]
       const on = key === 'afterHoursMenu' ? v === 'on' || v === 'test' : v === true
       return {
         id, label: SWITCHES[id].label, on, available: reads.includes(key),
-        text: !reads.includes(key) ? 'Чекає оновлення шлюзу 901 (зараз — налаштування шлюзу)' : v == null ? 'Як у налаштуваннях шлюзу' : key === 'afterHoursMenu' && v === 'test' ? 'Лише тестовим номерам' : on ? onText : offText,
+        text: !reads.includes(key) ? whyNot(key) : v == null ? 'Як у налаштуваннях шлюзу' : key === 'afterHoursMenu' && v === 'test' ? 'Лише тестовим номерам' : on ? onText : offText,
         updatedAt: gw.updatedAt || null, updatedBy: gw.updatedBy || null,
       }
     }
@@ -1087,10 +1091,14 @@ export function registerDeskPhone(app, deps = {}) {
     bot901: (on, st) => on
       ? `Увімкнути бота 901 для ВСІХ вхідних.\nЛінії компанії: кожен вхідний спершу приймає ШІ-бот 901 (${(st.botOnConfig?.routeId || BOT_ON_DEFAULT.routeId)}), далі — оператор 906 і голосова пошта.\nДіє з наступного дзвінка.`
       : 'Вимкнути бота 901 для ВСІХ вхідних.\nВхідні підуть за сценарієм лінії в Binotel (без бота), як до 02.12. Імена клієнтів у Binotel лишаються.\nДіє з наступного дзвінка.',
-    forward: (on) => (on ? 'Шлюз 901 переводитиме клієнтів на ваш мобільний.' : 'Шлюз 901 НЕ переводитиме клієнтів на ваш мобільний.'),
-    night: (on) => (on ? 'Увімкнути нічне меню шлюзу 901: у неробочий час клієнт може натиснути «1» і дійти до чергового.' : 'Вимкнути нічне меню шлюзу 901: у неробочий час відповідає лише ШІ.'),
+    forward: (on) => (on
+      ? 'Шлюз 901 переводитиме клієнтів на ваш мобільний.'
+      : 'Шлюз 901 переводитиме клієнтів на лінію 906 (настільний телефон і iPhone через посередник), а не на мобільний.\nПоки 906 не зареєстрована в посереднику, шлюз ~10 с пробуватиме з\'єднати й скаже «з\'єднати не вдалося» — тоді краще «Не турбувати».'),
+    night: (on, st, gwReads, full) => (on
+      ? (full ? 'Увімкнути нічне меню шлюзу 901 для ВСІХ: у неробочий час клієнт може натиснути «1» і дійти до чергового.' : 'Увімкнути нічне меню шлюзу 901 лише для тестових номерів (поки «Испытания» не приймуть T-259).')
+      : 'Вимкнути нічне меню шлюзу 901: у неробочий час відповідає лише ШІ.'),
     dnd: (on, st, gwReads) => (on
-      ? `Увімкнути «Не турбувати» на настільному телефоні: він не дзвонитиме (iPhone — дзвонитиме).${gwReads ? '\nШлюз 901 не переводитиме клієнтів на вас — запише передзвін.' : ''}`
+      ? `Увімкнути «Не турбувати» на настільному телефоні: він не дзвонитиме (iPhone — дзвонитиме).${gwReads ? '\nШлюз 901 не набиратиме ні 906, ні ваш мобільний — ШІ запише питання і передзвін. Уночі — і чергового, якщо черговий — ваш мобільний.' : ''}`
       : `Вимкнути «Не турбувати»: настільний телефон знову дзвонить.${gwReads ? '\nШлюз 901 знову переводить клієнтів на вас.' : ''}`),
   }
   const prepareSwitch = async (body, staff) => {
@@ -1105,7 +1113,7 @@ export function registerDeskPhone(app, deps = {}) {
     const gwReads = await gatewayRef().get().then((g) => (g.exists && Array.isArray(g.data().readsSwitches) ? g.data().readsSwitches.includes('ownerDnd') : false)).catch(() => false)
     const actionId = newId(16)
     const at = now()
-    const summary = SWITCH_TEXT[id](on, st, gwReads)
+    const summary = SWITCH_TEXT[id](on, st, gwReads, (await loadSettings()).nightMenuFull === true)
     await col(ACTIONS).doc(actionId).set({
       id: actionId, type: 'switch', params: { id, on, mac: mac || null }, summary, mac: mac || null, uid: staff.uid,
       status: 'pending', createdAt: new Date(at).toISOString(), expiresAt: new Date(at + ACTION_TTL_MS).toISOString(),
@@ -1151,7 +1159,9 @@ export function registerDeskPhone(app, deps = {}) {
       const reads = Array.isArray(gw.readsSwitches) ? gw.readsSwitches : []
       const sw = gw.switches && typeof gw.switches === 'object' ? gw.switches : {}
       if (id !== 'dnd' && !reads.includes(key)) return { ok: false, code: 'UNAVAILABLE', text: '⛔ Шлюз 901 ще не читає цей перемикач — нічого не змінено.' }
-      const value = key === 'afterHoursMenu' ? (on ? 'on' : 'off') : on
+      // Нічне меню — «test» (лише тестовим номерам), поки власник не дозволив усім (system/deskPhone.nightMenuFull після T-259).
+      const full = id === 'night' && on ? (await tx.get(settingsRef())).data()?.nightMenuFull === true : false
+      const value = key === 'afterHoursMenu' ? (on ? (full ? 'on' : 'test') : 'off') : on
       if (id !== 'dnd' || reads.includes(key)) tx.set(gatewayRef(), { switches: { ...sw, [key]: value }, updatedAt: nowIso(), updatedBy: by }, { merge: true })
       if (id === 'dnd' && mac) tx.set(phoneRef(mac), { dndWanted: on, dndWantedAt: nowIso() }, { merge: true })
       tx.set(col(SWITCH_LOG).doc(), { ...switchLogEntry(staff, id, sw[key] ?? null, value, mac), to: on })
