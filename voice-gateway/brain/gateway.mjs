@@ -37,6 +37,7 @@ import { makeElevenLabsProvider } from './realtime-elevenlabs.mjs'
 import { buildInstructions, firstMessageFor, toolsFor, speakable, BRAND_TEXTS } from './aiprompt.mjs'
 import { hoursText } from './hours.mjs'
 import { makeAiCallStore } from './aicalls.mjs'
+import { makeSwitchesWatcher, supportedSwitches, switchesProblems } from './switches.mjs'
 import { makeStaffState } from './staffstate.mjs'
 import { makeRouteEvents } from './routeevents.mjs'
 import { fetchConversationCost, costLine } from './aicost.mjs'
@@ -474,6 +475,8 @@ async function main() {
     config.managerUri = extUri(managerRaw, config.sipServer)
     config.fallbackUri = fallbackRaw ? extUri(fallbackRaw, config.sipServer) : ''
     config.managers = resolveManagers(config.managersSpec, config.managerUri)
+    config.managerDeskUri = extUri(config.managerDesk, config.sipServer)
+    config.managerMobileUri = extUri(config.managerMobile, config.sipServer)
   }
 
   // Синтез і пошук — необов'язкові: не вдалося підготувати → дзвінки йдуть без картки / лише з номером
@@ -815,7 +818,24 @@ async function main() {
     Promise.all([engineLog, traceLog].filter(Boolean).map((w) => w.end())),
     new Promise((r) => setTimeout(r, 1000)),
   ])
-  const exitNow = (code) => flushLogs().then(() => process.exit(code))
+  // Перед виходом — ще й зовнішні дії (зняти readsSwitches у Firestore), разом не довше 2 с
+  const exitHooks = []
+  const exitNow = (code) => Promise.all([
+    flushLogs(),
+    Promise.race([Promise.allSettled(exitHooks.map((f) => f())), new Promise((r) => setTimeout(r, 2000))]),
+  ]).then(() => process.exit(code))
+
+  // Перемикачі з порталу (switches.mjs, документ system/voiceGateway): лише з VG_SWITCHES=firestore. Які виконуємо —
+  // за налаштуваннями (readsSwitches у документі); значення беремо з наступного дзвінка
+  let switches = null
+  if (config.switchesSource === 'firestore' && !args.local) {
+    const supported = supportedSwitches(config)
+    const problems = switchesProblems(config)
+    switches = makeSwitchesWatcher({ projectId: config.firebaseProject, supported, log: status })
+    status(`переключатели из портала (system/voiceGateway): выполняю ${supported.join(', ') || 'ничего'}${problems.length ? `; не выполняю: ${problems.join('; ')}` : ''}`)
+    switches.start()
+    exitHooks.push(() => switches.stop())
+  }
 
   function boot() {
     let lastReg = ''
@@ -833,6 +853,7 @@ async function main() {
       dutyLimits,
       stt,
       dutyRecordPath: (o) => makeDutyRecordPath({ dataDir: config.dataDir, timeZone: config.timeZone, ...o }),
+      switches,
       // Рушій без звуку до мозку (ready.audio) — сесії ШІ немає: available() === false, і сценарій іде рівно як busy
       // (у неробочий час теж набирає менеджера, а не каже клієнту «лінія зайнята» без жодного дзвінка)
       ai: aiFactory

@@ -151,6 +151,7 @@ import { requestStatusFor, stripVoiceTags, speakable, CALLBACK_PROMISE, LINK_MAN
 import { inHours, callbackUntilMs, dutyKeysAt, afterHoursPromiseMs, addWorkHours, promiseWords } from './hours.mjs'
 import { hidePhones, dsCardText } from './card.mjs'
 import { discussionFor, dsRequestFor, dsNeedsCalls, resolveLead, routeFor, dsJournal } from './route.mjs'
+import { applySwitches, describeSwitches } from './switches.mjs'
 
 const ok2xx = (c) => Number(c) >= 200 && Number(c) < 300
 const NO_ANSWER_MODES = ['busy', 'fallback', 'voicemail', 'ai']
@@ -320,6 +321,11 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   const opGroup = managerGroupOf(config.managerUri, managers) || (opKey ? [opKey] : [])
   let mgrKey = opKey
   let mgrGroup = opGroup
+  // «Не турбувати» (перемикач ownerDnd, switches.mjs): жоден номер групи власника (група VG_MANAGER) не набираємо —
+  // ШІ не пропонує з'єднання, записує питання й передзвін; уночі черговий із цієї групи не набирається
+  const dndOn = config.ownerDnd === true
+  const dndBlocks = (group) => dndOn && (group || []).some((k) => opGroup.includes(k))
+  let dndSaid = false
   const referOnClient = callback && config.callbackReferOn === 'client'
   const targets = {
     manager: { uri: config.managerUri, timeoutSec: config.managerTimeoutSec, prefix: 'mgr', retry: true },
@@ -500,6 +506,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // ---------- старт ----------
 
   function start() {
+    if (config.switchesUsed && !callback) say(`переключатели: ${describeSwitches(config.switchesUsed)}`)
     if (rejectReason || !allowed) {
       reason = rejectReason || (externalDenied ? 'manager_external' : 'not_allowed')
       hangup(A, 486)
@@ -842,7 +849,9 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     phase = 'night'
     greeting = 'off'
     route = { branch: 'after_hours', why: 'menu', dataMs: null, decidedBy: null }
+    // «Не турбувати»: черговий із групи власника — як відсутній (меню без «1», лише ШІ)
     const keys = dutyKeysAt(config.duty, new Date(clock.now()), config.dutyTz || 'Europe/Berlin')
+      .filter((k) => !dndBlocks(managerGroupOf(partyKey(k) || k, managers)))
     // повторний дзвінок (у черзі вже є цей номер, свіжий) — короткий варіант меню; дивимось ДО нового запису
     let short = false
     let prevNote = null
@@ -946,6 +955,10 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       const lead = resolveLead({ ds: { snapshotKey: partyKey(key) || key }, config, managers })
       if (!lead?.uri || !lead?.group) {
         night.dutyWhy = 'bad_key'
+        continue
+      }
+      if (dndBlocks(lead.group)) {
+        night.dutyWhy = 'duty_dnd'
         continue
       }
       if (night.tried.includes(lead.key)) continue
@@ -1821,6 +1834,13 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
 
   function dial() {
     if (phase !== 'dialing' || legA.down) return
+    // «Не турбувати»: номер групи власника не набираємо — далі як «менеджер не взяв», без повторів і без INVITE
+    if (target === 'manager' && !callback && dndBlocks(mgrGroup)) {
+      if (!dndSaid) say('«Не турбувати» (переключатель): владельцу не звоню')
+      dndSaid = true
+      later('dnd', 0, () => stageFailed('manager_dnd'))
+      return
+    }
     const t = targets[target]
     const attempt = dials.filter((d) => d.to === target).length + 1
     const ref = `${t.prefix}-${A}-${attempt}`
@@ -2446,7 +2466,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   const aiTransferAllowed = () => (night
     ? !!aiDutyMode() && aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && (!v2 || noticeOk())
     : (aiUrgentOnly() || aiKindTransfers(aiInfo?.sessionKind)) &&
-      aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && !!config.managerUri && (!aiAfterHours() || aiUrgentOnly()) && (!v2 || noticeOk()))
+      aiInfo.transfers + (aiInfo.joins || 0) < Math.max(0, Number(config.aiTransferMax ?? 1) || 0) && !!config.managerUri && (!aiAfterHours() || aiUrgentOnly()) && (!v2 || noticeOk()) &&
+      !dndBlocks(aiUrgentOnly() ? urgentLead()?.group : opGroup))
   // В19: у discussion_unavailable без VG_DS_AI_TRANSFER — з'єднати лише у винятках
   const aiExceptionsOnly = () => aiInfo?.sessionKind === 'discussion_unavailable' && !(Number(config.dsAiTransfer) > 0)
 
@@ -2670,7 +2691,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       return notice(pendingCb?.stored ? 'dsNoAi' : null, 'ds_callback')
     }
     // «ШІ одразу»: менеджеру в цьому дзвінку ще не дзвонили — «лінія зайнята» була б неправдою: 82 і звичний набір
-    if (v2 && !dials.some((d) => d.to === 'manager') && config.managerUri && !aiAfterHours() && !legA.down && !legA.gone) return aiDownConnect(why)
+    if (v2 && !dials.some((d) => d.to === 'manager') && config.managerUri && !aiAfterHours() && !legA.down && !legA.gone && !dndBlocks(opGroup)) return aiDownConnect(why)
     if (!pendingCb?.stored && (pendingCb?.removed || aiInfo.note?.callback === false)) {
       outcome = aiInfo.note ? 'ai_noted' : 'ai_answered'
       say(`ИИ недоступен (${why}) — клиент отказался от перезвона, кладу трубку`)
@@ -3729,6 +3750,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
       abortReason,
       answeredBy,
       ...(afterHoursUrgent ? { afterHoursUrgent: true } : {}),
+      ...(config.switchesUsed ? { switches: config.switchesUsed } : {}), // перемикачі з порталу, що діяли на цей дзвінок
       noAnswerMode,
       fallbackMode,
       category,
@@ -3843,7 +3865,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
 // ---------- диспетчер: події рушія → потрібний сценарій ----------
 // Вхідний створює сценарій; 'dialing' прив'язує ногу B за ref; решта — за номером виклику (error без call — за ref).
 // Подію для ще невідомого виклику тримаємо недовго: рушій міг повідомити стан B раніше за 'dialing'.
-export function createDispatcher({ config, send, clock, lookup = null, buildCard, tts = null, voicemailPath = null, callbacks = null, ai = null, log = () => {}, onDone = () => {}, staffState = null, appCalls = null, routeEvent = null, resendLink = null, dutyLimits = null, stt = null, dutyRecordPath = null }) {
+export function createDispatcher({ config, send, clock, lookup = null, buildCard, tts = null, voicemailPath = null, callbacks = null, ai = null, log = () => {}, onDone = () => {}, staffState = null, appCalls = null, routeEvent = null, resendLink = null, dutyLimits = null, stt = null, dutyRecordPath = null, switches = null }) {
   const byCall = new Map()
   const byRef = new Map()
   const active = new Set()
@@ -3936,9 +3958,18 @@ export function createDispatcher({ config, send, clock, lookup = null, buildCard
       }
       send(cmd)
     }
+    // Перемикачі з порталу (switches.mjs) — на весь дзвінок: копія налаштувань із поточними значеннями
+    let callConfig = config
+    if (switches) {
+      try {
+        callConfig = applySwitches(config, switches.current(), switches.supported)
+      } catch (e) {
+        log(`переключатели: ${e?.message} — звонок по env`)
+      }
+    }
     flow = createFlow({
       incoming: ev,
-      config,
+      config: callConfig,
       send: flowSend,
       clock,
       lookup,

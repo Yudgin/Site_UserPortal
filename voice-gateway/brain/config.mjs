@@ -284,6 +284,14 @@ export function loadConfig(env = process.env) {
     manager: env.VG_MANAGER || '907',
     fallback: isOff(env.VG_FALLBACK) ? '' : env.VG_FALLBACK || '906',
     managerUri,
+    // Перемикачі з порталу (switches.mjs): VG_SWITCHES=firestore — читати system/voiceGateway.switches (без перезапуску);
+    // порожньо — лише env. Для forwardToMobile — дві адреси менеджера однієї групи VG_MANAGERS: настільна (906) і
+    // мобільний власника; VG_MANAGER лишається типовою адресою, поки перемикача немає.
+    switchesSource: String(env.VG_SWITCHES || '').trim().toLowerCase() === 'firestore' ? 'firestore' : 'off',
+    managerDesk: String(env.VG_MANAGER_DESK || '').trim(),
+    managerMobile: String(env.VG_MANAGER_MOBILE || '').trim(),
+    managerDeskUri: extUri(env.VG_MANAGER_DESK, sipServer),
+    managerMobileUri: extUri(env.VG_MANAGER_MOBILE, sipServer),
     fallbackUri: isOff(env.VG_FALLBACK) ? '' : extUri(env.VG_FALLBACK || '906', sipServer),
     // consult (типово) — запасній дзвонимо самі й переводимо REFER/Replaces, як менеджеру; blind — старе сліпе
     // переведення REFER без Replaces (лише для дослідів: живий Binotel відповідає на нього фінальним NOTIFY 200
