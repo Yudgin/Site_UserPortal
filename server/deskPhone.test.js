@@ -470,6 +470,8 @@ test('доступ: маршрути застосунку — лише влас�
     assert.equal(r.data.requisitesSet, true)
     assert.ok(r.data.smsTemplates.find((x) => x.id === 'invite'))
     assert.deepEqual(r.data.centers, [{ id: 'c1', name: 'Буча' }])
+    assert.ok(r.data.companyNumbers.includes('+380679278039') && r.data.companyNumbers.includes('901'), 'номери компанії й бота — для попередження перед набором')
+    assert.equal(r.data.transferTargets.some((t) => t.number === '901'), false, 'бота серед швидких цілей переводу немає')
     assert.equal((await post('settings', { requisitesText: 'Счёт' })).status, 400, 'лише українською')
     assert.equal((await post('settings', { requisitesText: 'ФОП Іваненко, IBAN UA00' })).status, 200)
   } finally { close() }

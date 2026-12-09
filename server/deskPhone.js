@@ -100,6 +100,8 @@ export const SWITCHES = {
   dnd: { label: 'Не турбувати', gw: 'ownerDnd' },
 }
 export const QUICK_ACTIONS = ['remind_1h', 'callback_later', 'sms_requisites', 'repair_from_call']
+// Лінії компанії (усі три — на бота 901 з 02.12); перелік можна змінити в system/deskPhone.companyNumbers.
+export const DEFAULT_COMPANY_NUMBERS = ['+380679278039', '+380443338049', '+380679468531']
 const ALL_EVENTS = [...Object.keys(CALL_EVENTS), ...DEVICE_EVENTS]
 
 const nowIso = () => new Date().toISOString()
@@ -955,15 +957,25 @@ export function registerDeskPhone(app, deps = {}) {
       deps.loadFeedSettings ? deps.loadFeedSettings().catch(() => normalizeFeedSettings(null)) : normalizeFeedSettings(null),
     ])
     const labels = feedS?.labels || {}
+    const botLines = (feedS?.botLines || ['901']).map((x) => strv(x).trim()).filter(Boolean)
+    // Бота 901 серед швидких цілей переводу немає: перевід зі стола може виглядати для шлюзу як «передзвін менеджера»
+    // (повідомлення сесії шлюзу 2026-12-09) — доки посередник 906 і шлюз не погодять, як виглядає перевід.
     const transfer = Array.isArray(settings.transferTargets) && settings.transferTargets.length
       ? settings.transferTargets.filter((t) => t && strv(t.number)).map((t) => ({ number: strv(t.number), label: strv(t.label) || strv(t.number) }))
-      : Object.entries(labels).filter(([k]) => /^\d{3,4}$/.test(k) && k !== '906').map(([k, v]) => ({ number: k, label: strv(v) }))
+      : Object.entries(labels).filter(([k]) => /^\d{3,4}$/.test(k) && k !== '906' && !botLines.includes(k)).map(([k, v]) => ({ number: k, label: strv(v) }))
+    // Номери, дзвінок на які зі стола шлюз 901 вважає передзвоном менеджера: одразу набирає клієнта зі своєї черги або
+    // «останнього клієнта» (повідомлення сесії шлюзу 2026-12-09). Застосунок перед набором попереджає.
+    const company = [...new Set([
+      ...(Array.isArray(settings.companyNumbers) ? settings.companyNumbers : DEFAULT_COMPANY_NUMBERS),
+      ...(feedS?.lines || []),
+    ].map((x) => normPhone(strv(x))).filter(Boolean))]
     return {
       centers,
       smsTemplates: templatesOf(settings).map(({ id, title, kind, needs, text }) => ({ id, title, kind, needs: needs || null, text: kind === 'text' ? strv(text) : null })),
       requisitesSet: !!strv(settings.requisitesText).trim(),
       notePhrases: Array.isArray(settings.notePhrases) && settings.notePhrases.length ? settings.notePhrases.map((x) => oneLine(x, 120)).filter(Boolean) : NOTE_PHRASES,
       transferTargets: transfer,
+      companyNumbers: [...company, ...botLines],
       apkVersion: apkVersionOf(settings) || null,
       defaultCenterId: strv(settings.defaultCenterId) || null,
       defaultParcelSize: ['small', 'big'].includes(settings.defaultParcelSize) ? settings.defaultParcelSize : null,
