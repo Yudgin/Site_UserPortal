@@ -2347,7 +2347,9 @@ SMS), запись в журнал `notifications` с `meta.source` (`voice-gate
   из приложения); `updatedBy: deskphone:<email>` в документах.
 - **Откат.** Автонастройка в режимах: `/api/deskphone/p/<токен>/nolauncher/…` — штатный рабочий стол, приложение остаётся;
   `/rollback/…` — `app.uninstall`, пустые Action URL; адрес автонастройки в файле указывает на тот же режим (ежедневный
-  повтор режим не сбрасывает). `system/deskPhone.provisionMode` — то же для обычного адреса. Сырые `$remote/$call_id` —
+  повтор режим не сбрасывает). `system/deskPhone.provisionMode` — то же для обычного адреса. Штатный рабочий стол в этих
+  режимах — `system/deskPhone.stockLauncher` (packageName/className из выгрузки конфигурации телефона до установки), иначе
+  пустое значение. Сырые `$remote/$call_id` —
   `deskPhones/{mac}.lastRaw` и `calls/*.raw`; журнал для проверки — `server/scripts/deskphone-calls.mjs` (только чтение,
   номера — последние 4 цифры).
 - **Проверено** (2026-12-09): тесты сервера 1074/1074 (15 новых), после дополнения — 1079/1079 (20 тестов модуля); приложение — на эмуляторе AOSP API 33 без сервисов Google,

@@ -315,7 +315,10 @@ export function staleCurrent(cur, nowMs = Date.now()) {
 // 'rollback' — прибрати застосунок і події: телефон знову звичайний Yealink. Адреса автонастройки в кожному режимі
 // вказує на той самий режим — щоденний повтор режим не скидає (повернутися — змінити адресу на звичайну).
 export const PROVISION_MODES = ['normal', 'nolauncher', 'rollback']
-export function buildProvisionConfig({ base, token, apkFile = 'runferry-crm.apk', appVersion = '', pmSpecial = true, extra = '', mode = 'normal' }) {
+// stockLauncher — штатний робочий стіл Yealink (packageName/className із вивантаженої до встановлення конфігурації
+// телефона, system/deskPhone.stockLauncher); немає — порожнє значення (має повернути типовий — перевіряється в T-270).
+export function buildProvisionConfig({ base, token, apkFile = 'runferry-crm.apk', appVersion = '', pmSpecial = true, extra = '', mode = 'normal', stockLauncher = '' }) {
+  const stock = /^[\w.]+\/[\w.$]+$/.test(String(stockLauncher || '')) ? String(stockLauncher) : ''
   const root = `${String(base).replace(/\/+$/, '')}/api/deskphone`
   const ev = (name) => `${root}/e/${token}?e=${name}&mac=$mac&cid=$call_id&remote=$remote&local=$local&user=$active_user&display=$display_remote`
   const self = `${root}/p/${token}/${mode === 'normal' ? '' : `${mode}/`}`
@@ -336,7 +339,7 @@ export function buildProvisionConfig({ base, token, apkFile = 'runferry-crm.apk'
       ...head,
       '## Відкат: прибрати RunFerry CRM, штатний робочий стіл, без подій на портал.',
       `app.uninstall = ${APP_PACKAGE}`,
-      'features.launcher_default = ',
+      `features.launcher_default = ${stock}`,
       ...eventNames.map((n) => `action_url.${n} = `),
     ].join('\n')}\n`
   }
@@ -345,7 +348,7 @@ export function buildProvisionConfig({ base, token, apkFile = 'runferry-crm.apk'
     `## Застосунок RunFerry CRM${appVersion ? ` ${appVersion}` : ''}: встановлення і робочий стіл (SDK Yealink v1.4, §2.2.1, §10.2).`,
     ...(pmSpecial ? ['pm.version = special'] : []),
     `app.install_url = ${root}/p/${token}/${apkFile}`,
-    mode === 'nolauncher' ? '## Режим nolauncher: робочий стіл — штатний Yealink, застосунок — в меню застосунків.\nfeatures.launcher_default = ' : `features.launcher_default = ${APP_LAUNCHER}`,
+    mode === 'nolauncher' ? `## Режим nolauncher: робочий стіл — штатний Yealink, застосунок — в меню застосунків.\nfeatures.launcher_default = ${stock}` : `features.launcher_default = ${APP_LAUNCHER}`,
     '',
     '## Керування телефоном із застосунку (Action URI на 127.0.0.1) без запиту «Allow remote control?»; DND — командою.',
     'features.action_uri.enable = 1',
@@ -1270,7 +1273,7 @@ export function registerDeskPhone(app, deps = {}) {
         const docMode = PROVISION_MODES.includes(settings.provisionMode) ? settings.provisionMode : 'normal'
         const mode = pathMode || docMode
         res.set('Cache-Control', 'no-store')
-        return res.type('text/plain').send(buildProvisionConfig({ base, token: TOKEN, apkFile, appVersion: ver, pmSpecial: PM_SPECIAL, extra: mode === 'rollback' ? '' : strv(settings.provisionExtra), mode }))
+        return res.type('text/plain').send(buildProvisionConfig({ base, token: TOKEN, apkFile, appVersion: ver, pmSpecial: PM_SPECIAL, extra: mode === 'rollback' ? '' : strv(settings.provisionExtra), mode, stockLauncher: strv(settings.stockLauncher) }))
       }
       if (/^runferry-crm(-[\d.]+)?\.apk$/.test(file)) {
         if (!deps.getApk) return res.status(404).type('text/plain').send('no apk')

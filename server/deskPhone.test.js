@@ -2,6 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import express from 'express'
 import { Readable } from 'node:stream'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import fs from 'node:fs'
 import {
   normMac, remoteNumber, parseEvent, applyEvent, callKeyOf, quickClient, callerNameText, buildProvisionConfig,
   buildHome, staleCurrent, templateText, registerDeskPhone, DEFAULT_SMS_TEMPLATES, reminderText, pickTransferred, botState,
@@ -74,12 +78,41 @@ const LOOKUP = {
   orders: [{ id: 'bo-1', status: 'done', soldAt: '2026-05-13T10:00:00Z', serialNumber: 'RF-1234', model: 'Solo V3' }],
 }
 
+// Сервер на unix-сокеті, а не на TCP-порту: тести інших файлів ідуть паралельно, і на macOS сервер на 127.0.0.1 може
+// зайняти порт сервера, що слухає всі адреси (SO_REUSEADDR) — запити тоді йдуть не туди. Наші тести в цю лотерею не грають:
+// глобальний fetch цього файлу для адрес http://127.0.0.1:<n> наших серверів іде в їхній сокет.
+const sockets = new Map() // host → шлях сокета
+const realFetch = globalThis.fetch
+globalThis.fetch = (url, opts = {}) => {
+  const u = new URL(url)
+  const sock = sockets.get(u.host)
+  if (!sock) return realFetch(url, opts)
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: sock, path: u.pathname + u.search, method: opts.method || 'GET', headers: { host: u.host, ...(opts.headers || {}) } }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks)
+        resolve({ status: res.statusCode, ok: res.statusCode < 400, headers: { get: (k) => res.headers[String(k).toLowerCase()] ?? null }, text: async () => buf.toString('utf8'), json: async () => JSON.parse(buf.toString('utf8')) })
+      })
+    })
+    req.on('error', reject)
+    if (opts.body) req.write(opts.body)
+    req.end()
+  })
+}
+let sockN = 0
 async function serve(deps) {
   const app = express()
   app.use(express.json())
   const mod = registerDeskPhone(app, deps)
-  const server = await new Promise((r) => { const s = app.listen(0, () => r(s)) })
-  return { mod, base: `http://127.0.0.1:${server.address().port}`, close: () => server.close() }
+  const n = ++sockN
+  const sock = path.join(os.tmpdir(), `deskphone-test-${process.pid}-${n}.sock`)
+  try { fs.unlinkSync(sock) } catch { /* немає — добре */ }
+  const server = await new Promise((r) => { const s = app.listen(sock, () => r(s)) })
+  const host = `127.0.0.1:${40000 + n}`
+  sockets.set(host, sock)
+  return { mod, base: `http://${host}`, close: () => { server.close(); sockets.delete(host); try { fs.unlinkSync(sock) } catch { /* уже прибрано */ } } }
 }
 const env = (extra = {}) => ({ DESKPHONE_TOKEN: TOKEN, DESKPHONE_PBX_TOKEN: PBX, PAYMENTS_ADMIN_TOKEN: 'adm', OWNER_TELEGRAM_CHAT_ID: '555', ...extra })
 const owner = { uid: 'owner-uid', email: 'admin@runferry.de', role: 'owner', centers: [] }
@@ -677,6 +710,8 @@ test('аварійні режими автонастройки: nolauncher — �
   assert.match(r, /\napp\.uninstall = com\.runferry\.deskphone\n/)
   assert.doesNotMatch(r, /app\.install_url|pm\.version/)
   assert.match(r, /\naction_url\.incoming_call = \n/)
+  assert.match(buildProvisionConfig({ base: 'https://a', token: TOKEN, mode: 'rollback', stockLauncher: 'com.yealink.launcher/com.yealink.launcher.Main' }), /\nfeatures\.launcher_default = com\.yealink\.launcher\/com\.yealink\.launcher\.Main\n/)
+  assert.match(buildProvisionConfig({ base: 'https://a', token: TOKEN, mode: 'nolauncher', stockLauncher: 'bad value; rm' }), /\nfeatures\.launcher_default = \n/, 'сміття — порожнє значення')
   const db = memDb({ 'system/deskPhone': { provisionMode: 'rollback' } })
   const { base, close } = await serve({ adminDb: db, env: env(), now: () => NOW })
   try {
