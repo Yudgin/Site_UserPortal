@@ -1331,7 +1331,7 @@ if (adminDb) {
   const apkBucket = process.env.DESKPHONE_APK_BUCKET || `${FIREBASE_PROJECT_ID}.firebasestorage.app`
   registerDeskPhone(app, {
     adminDb, siteUrl: SITE_URL, agent: deskAgent, findRequests: deskCore.findRequests, loadCard: clientCard.loadCard,
-    resendRequestLink: requestLink.resendRequestLink, invites: chatInviteActions, npRequest,
+    resendRequestLink: requestLink.resendRequestLink, invites: chatInviteActions, npRequest, getBinotel: () => binotelQueue,
     loadFeedSettings: () => callFeed.loadSettings(),
     summary: makeDeskSummary({ adminDb, getBinotel: () => binotelQueue, anthropic, loadFeedSettings: () => callFeed.loadSettings() }),
     getApk: async (object) => {

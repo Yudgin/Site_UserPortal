@@ -27,7 +27,7 @@ import { verifyFirebaseStaff, verifyFirebaseAdmin } from './adminAuth.js'
 import { rateLimit, clientIp } from './rateLimit.js'
 import { makeClientLookup } from './clientLookup.js'
 import { clientInfo, makeTelegram, esc, phoneShown, classifyCall, normalizeFeedSettings } from './callFeed.js'
-import { pickRequests, isOpen, STAGE_UK, STATUS_UK, DEFAULT_ROUTING } from './binotelWebhook.js'
+import { pickRequests, isOpen, STAGE_UK, STATUS_UK, normalizeRouting } from './binotelWebhook.js'
 import { clientPageLink } from './requestLink.js'
 import { smsSegments } from './chatInvitePrompt.js'
 
@@ -86,10 +86,25 @@ export const CALL_EVENTS = {
   held: { flag: { held: true } },
   unheld: { flag: { held: false } },
 }
-export const DEVICE_EVENTS = new Set(['setup_completed', 'registered', 'unregistered', 'register_failed', 'ip_change', 'setup_autop_finish'])
+export const DEVICE_EVENTS = new Set(['setup_completed', 'registered', 'unregistered', 'register_failed', 'ip_change', 'setup_autop_finish', 'dnd_on', 'dnd_off'])
+export const SWITCH_LOG = 'switchLog'
+// «Бот 901 увімкнено» — як було на 2026-12-09: усі вхідні → сценарій 124749 «ШІ-бот 901 → оператор 906 → голосова пошта».
+export const BOT_ON_DEFAULT = { scope: 'all', mode: 'route', routeId: 124749, routeType: 'route' }
+// Перемикачі шлюзу 901 — system/voiceGateway.switches (шлюз читає документ без перезапуску — це його код і викладка;
+// поки шлюз не записав їх у readsSwitches, перемикач показується «чекає оновлення шлюзу»).
+export const GATEWAY_DOC = ['system', 'voiceGateway']
+export const SWITCHES = {
+  bot901: { label: 'Бот 901' },
+  forward: { label: 'Переадресація на мій мобільний', gw: 'forwardToMobile' },
+  night: { label: 'Нічне меню', gw: 'afterHoursMenu' },
+  dnd: { label: 'Не турбувати', gw: 'ownerDnd' },
+}
+export const QUICK_ACTIONS = ['remind_1h', 'callback_later', 'sms_requisites', 'repair_from_call']
 const ALL_EVENTS = [...Object.keys(CALL_EVENTS), ...DEVICE_EVENTS]
 
 const nowIso = () => new Date().toISOString()
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0 }
+const asList = (v) => (Array.isArray(v) ? v : v && typeof v === 'object' ? Object.values(v) : [])
 const strv = (v) => (typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '')
 const msOf = (v) => (v && typeof v.toMillis === 'function' ? v.toMillis() : Date.parse(strv(v)) || 0)
 const clip = (s, max) => { const t = strv(s).trim(); return t.length <= max ? t : `${t.slice(0, max - 1).trimEnd()}…` }
@@ -143,6 +158,8 @@ export function parseEvent(q = {}, nowMs = Date.now()) {
     model: oneLine(g('model'), 40),
     firmware: oneLine(g('fw'), 60),
     ip: oneLine(g('ip'), 60),
+    // Як прийшло (для перевірки на телефоні: вигляд $remote і $call_id від посередника 906).
+    raw: { remote: oneLine(g('remote'), 120), display: oneLine(g('display'), 120), cid: oneLine(g('cid'), 120), local: oneLine(g('local'), 120), user: oneLine(g('user'), 60) },
     at: new Date(nowMs).toISOString(),
   }
 }
@@ -215,7 +232,7 @@ export function applyEvent({ cur = null, log = null, ev, nowMs = Date.now() }) {
         key, callId: ev.callId || null, direction: spec.start, state: spec.state,
         phone: ev.remote.phone || null, raw: ev.remote.raw || null, internal: ev.remote.internal || null,
         display: ev.display || null, startedAt: at, answeredAt: spec.state === 'talking' ? at : null, endedAt: null,
-        outcome: null, held: false, client: null, clientLoaded: !ev.remote.phone,
+        outcome: null, held: false, client: null, clientLoaded: !ev.remote.phone && !ev.remote.internal,
       }
     } else {
       next = { ...base }
@@ -259,6 +276,31 @@ export function applyEvent({ cur = null, log = null, ev, nowMs = Date.now() }) {
   return { key, log: next, current: becomesCurrent ? brief : undefined, started }
 }
 
+// Перевід від бота 901: дзвінок приходить на стіл із номером лінії (CALLERID 901), бо посередник 906 номера клієнта
+// не знає (повідомлення сесії посередника 2026-12-09). Справжній номер — у Binotel stats/online-calls: зовнішній
+// дзвінок, що зараз на лінії стола (906); якщо такого ще не видно — єдиний, що зараз на лінії, звідки прийшов (901).
+export function pickTransferred(online, { internal = '', deskLines = ['906'], nowMs = Date.now() } = {}) {
+  const list = asList(online)
+    .map((c) => ({ c, int: strv(c?.internalNumber).trim(), startMs: num(c?.startTime) * 1000, phone: normPhone(strv(c?.externalNumber)) }))
+    .filter((x) => x.phone && (!x.startMs || nowMs - x.startMs < 3 * 3600000))
+    .sort((a, b) => b.startMs - a.startMs)
+  const atDesk = list.filter((x) => deskLines.includes(x.int))
+  if (atDesk.length) return { phone: atDesk[0].phone, gcid: strv(atDesk[0].c.generalCallID) || null, via: internal || null }
+  const atFrom = internal ? list.filter((x) => x.int === internal) : []
+  return atFrom.length === 1 ? { phone: atFrom[0].phone, gcid: strv(atFrom[0].c.generalCallID) || null, via: internal } : null
+}
+
+// Стан перемикача «Бот 901» за документом system/binotelRouting (як його бачить приймач Binotel).
+export function botState(doc) {
+  const r = normalizeRouting(doc)
+  if (r.missing) return { on: false, available: false, text: 'Документа маршрутизації немає — усе як у 1С', routing: null }
+  const routing = { scope: r.scope, mode: r.mode, routeId: r.routeId, routeType: r.routeType }
+  if (!r.enabled) return { on: false, available: false, text: 'Приймач аварійно вимкнено (enabled=false) — лише скриптом', routing }
+  if (r.mode === 'passthrough') return { on: false, available: true, text: 'Вимкнено: вхідні — за сценарієм лінії Binotel', routing }
+  if (r.scope !== 'all') return { on: false, available: true, text: `Лише тестові номери (${r.testNumbers.length})`, routing }
+  return { on: true, available: true, text: r.mode === 'route' ? `Усі вхідні → бот 901 (сценарій ${r.routeId})` : 'Усі вхідні — за категорією клієнта', routing }
+}
+
 // Поточний дзвінок «застиг» (загубилась подія кінця) — показувати як завершений.
 export function staleCurrent(cur, nowMs = Date.now()) {
   if (!cur || cur.state === 'ended') return false
@@ -269,31 +311,50 @@ export function staleCurrent(cur, nowMs = Date.now()) {
 }
 
 // Файл автонастройки телефона. base — адреса бекенда (https://…run.app), token — DESKPHONE_TOKEN.
-export function buildProvisionConfig({ base, token, apkFile = 'runferry-crm.apk', appVersion = '', pmSpecial = true, extra = '' }) {
+// mode: 'normal' — застосунок і робочий стіл; 'nolauncher' — застосунок лишається, робочий стіл — штатний Yealink;
+// 'rollback' — прибрати застосунок і події: телефон знову звичайний Yealink. Адреса автонастройки в кожному режимі
+// вказує на той самий режим — щоденний повтор режим не скидає (повернутися — змінити адресу на звичайну).
+export const PROVISION_MODES = ['normal', 'nolauncher', 'rollback']
+export function buildProvisionConfig({ base, token, apkFile = 'runferry-crm.apk', appVersion = '', pmSpecial = true, extra = '', mode = 'normal' }) {
   const root = `${String(base).replace(/\/+$/, '')}/api/deskphone`
   const ev = (name) => `${root}/e/${token}?e=${name}&mac=$mac&cid=$call_id&remote=$remote&local=$local&user=$active_user&display=$display_remote`
-  const lines = [
+  const self = `${root}/p/${token}/${mode === 'normal' ? '' : `${mode}/`}`
+  const eventNames = [...Object.keys(CALL_EVENTS), 'setup_completed', 'registered', 'dnd_on', 'dnd_off']
+  const head = [
     '#!version:1.0.0.1',
-    `## RunFerry CRM — автонастройка Yealink SIP-T88W Pro. Згенеровано сервером порталу ${nowIso().slice(0, 10)}.`,
+    `## RunFerry CRM — автонастройка Yealink SIP-T88W Pro${mode === 'normal' ? '' : ` (режим ${mode})`}. Згенеровано сервером порталу ${nowIso().slice(0, 10)}.`,
     '## Секрет лише в адресах цього файлу — не пересилати й не викладати.',
     '',
     '## Звідки брати налаштування далі (той самий адрес; щодоби — оновлення застосунку).',
-    `static.auto_provision.server.url = ${root}/p/${token}/`,
+    `static.auto_provision.server.url = ${self}`,
     'static.auto_provision.repeat.enable = 1',
     'static.auto_provision.repeat.minutes = 1440',
     '',
+  ]
+  if (mode === 'rollback') {
+    return `${[
+      ...head,
+      '## Відкат: прибрати RunFerry CRM, штатний робочий стіл, без подій на портал.',
+      `app.uninstall = ${APP_PACKAGE}`,
+      'features.launcher_default = ',
+      ...eventNames.map((n) => `action_url.${n} = `),
+    ].join('\n')}\n`
+  }
+  const lines = [
+    ...head,
     `## Застосунок RunFerry CRM${appVersion ? ` ${appVersion}` : ''}: встановлення і робочий стіл (SDK Yealink v1.4, §2.2.1, §10.2).`,
     ...(pmSpecial ? ['pm.version = special'] : []),
     `app.install_url = ${root}/p/${token}/${apkFile}`,
-    `features.launcher_default = ${APP_LAUNCHER}`,
+    mode === 'nolauncher' ? '## Режим nolauncher: робочий стіл — штатний Yealink, застосунок — в меню застосунків.\nfeatures.launcher_default = ' : `features.launcher_default = ${APP_LAUNCHER}`,
     '',
-    '## Керування телефоном із застосунку (Action URI на 127.0.0.1) без запиту «Allow remote control?».',
+    '## Керування телефоном із застосунку (Action URI на 127.0.0.1) без запиту «Allow remote control?»; DND — командою.',
     'features.action_uri.enable = 1',
+    'features.dnd.allow = 1',
     'features.action_uri_limit_ip = 127.0.0.1',
     'features.show_action_uri_option = 0',
     '',
     '## Події дзвінків → портал (Action URL).',
-    ...[...Object.keys(CALL_EVENTS), 'setup_completed', 'registered'].map((n) => `action_url.${n} = ${ev(n)}`),
+    ...eventNames.map((n) => `action_url.${n} = ${ev(n)}`),
   ]
   if (extra) lines.push('', strv(extra).trim())
   return `${lines.join('\n')}\n`
@@ -434,6 +495,8 @@ export function registerDeskPhone(app, deps = {}) {
   const lookupClient = deps.lookupClient || (adminDb ? makeClientLookup(adminDb) : null)
   const telegram = deps.telegram || makeTelegram({ token: strv(env.TELEGRAM_BOT_TOKEN) })
   const agent = deps.agent || null
+  const getBinotel = deps.getBinotel || (() => null)
+  const sleep = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)))
   const col = (name) => adminDb.collection(name)
   const phoneRef = (mac) => col(PHONES).doc(mac)
   const settingsRef = () => col(SETTINGS_DOC[0]).doc(SETTINGS_DOC[1])
@@ -466,15 +529,43 @@ export function registerDeskPhone(app, deps = {}) {
   }
 
   // ---------- телефон: подія Action URL ----------
-  const enrich = async (mac, key, e164) => {
+  // Хто насправді дзвонить, коли на стіл переводить внутрішня лінія (бот 901): Binotel online-calls. Відповідь
+  // кешуємо на 3 с — запити до Binotel ідуть спільною чергою (≤ 1 на 3 с), а Asterisk чекає ім'я ≤ 1,5 с.
+  const deskLinesOf = (settings) => (Array.isArray(settings?.deskLines) && settings.deskLines.length
+    ? settings.deskLines.map((x) => strv(x).trim()).filter(Boolean) : ['906'])
+  let onlineCache = null
+  const onlineCalls = async () => {
+    if (onlineCache && now() - onlineCache.at < 3000) return onlineCache.list
+    const binotel = getBinotel()
+    if (!binotel) return null
+    const r = await binotel('stats/online-calls', {}, { priority: 1 })
+    onlineCache = { at: now(), list: asList(r?.callDetails) }
+    return onlineCache.list
+  }
+  const resolveTransfer = async (internal, { retries = 1, waitMs = 1500 } = {}) => {
+    if (!getBinotel()) return null
+    const settings = await loadSettings()
+    for (let i = 0; i <= retries; i++) {
+      try {
+        const hit = pickTransferred(await onlineCalls(), { internal, deskLines: deskLinesOf(settings), nowMs: now() })
+        if (hit) return hit
+      } catch (e) {
+        log('deskPhone online-calls:', e?.message || e)
+        return null
+      }
+      if (i < retries) { onlineCache = null; await sleep(waitMs) }
+    }
+    return null
+  }
+  const enrich = async (mac, key, e164, extra = {}) => {
     let client = null
     try {
-      const lookup = lookupClient ? await lookupClient(e164) : null
-      client = quickClient({ e164, lookup, siteUrl, nowMs: now() })
+      const lookup = e164 && lookupClient ? await lookupClient(e164) : null
+      client = e164 ? quickClient({ e164, lookup, siteUrl, nowMs: now() }) : null
     } catch (e) {
       log('deskPhone lookup:', e?.message || e)
     }
-    const patch = { client, clientLoaded: true }
+    const patch = { ...extra, client, clientLoaded: true }
     await adminDb.runTransaction(async (tx) => {
       const ref = phoneRef(mac)
       const s = await tx.get(ref)
@@ -491,12 +582,18 @@ export function registerDeskPhone(app, deps = {}) {
       const snap = await tx.get(ref)
       const d = snap.exists ? snap.data() : null
       const device = {
-        mac: ev.mac, lastSeenAt: ev.at, lastEvent: ev.event, lastIp: meta.ip || null,
+        mac: ev.mac, lastSeenAt: ev.at, lastEvent: ev.event, lastIp: meta.ip || null, lastRaw: { e: ev.event, ...ev.raw, at: ev.at },
         ...(ev.model ? { model: ev.model } : {}), ...(ev.firmware ? { firmware: ev.firmware } : {}),
         ...(ev.local ? { line: ev.local } : {}),
         ...(d ? {} : { createdAt: ev.at, name: 'Yealink T88W', current: null }),
       }
       if (!CALL_EVENTS[ev.event]) {
+        // «Не турбувати» змінили на самому телефоні (кнопка DND або наша команда) — стан і журнал.
+        if (ev.event === 'dnd_on' || ev.event === 'dnd_off') {
+          const on = ev.event === 'dnd_on'
+          Object.assign(device, { dnd: on, dndAt: ev.at })
+          if (!d || d.dnd !== on) tx.set(col(SWITCH_LOG).doc(), { switch: 'dnd', label: SWITCHES.dnd.label, from: d ? d.dnd === true : null, to: on, by: 'телефон', via: 'phone', mac: ev.mac, at: ev.at })
+        }
         tx.set(ref, device, { merge: true })
         return { key: null }
       }
@@ -507,11 +604,16 @@ export function registerDeskPhone(app, deps = {}) {
       const logSnap = logRef ? await tx.get(logRef) : null
       const logDoc = logSnap && logSnap.exists ? logSnap.data() : null
       const r = applyEvent({ cur, log: logDoc, ev, nowMs })
-      if (r.log) tx.set(ref.collection('calls').doc(r.key), r.log, { merge: true })
+      if (r.log) tx.set(ref.collection('calls').doc(r.key), { ...r.log, ...(r.started ? { raw: ev.raw } : {}) }, { merge: true })
       tx.set(ref, { ...device, ...(r.current !== undefined ? { current: r.current } : {}) }, { merge: true })
       return r
     })
     if (out.started && out.log?.phone) await enrich(ev.mac, out.key, out.log.phone)
+    else if (out.started && out.log?.internal) {
+      // Перевід із внутрішньої лінії (бот 901): шукаємо клієнта в Binotel online-calls.
+      const t = await resolveTransfer(out.log.internal)
+      await enrich(ev.mac, out.key, t?.phone || null, t ? { phone: t.phone, via: t.via, gcid: t.gcid } : {})
+    }
     return out
   }
 
@@ -809,6 +911,8 @@ export function registerDeskPhone(app, deps = {}) {
         } catch (e) {
           result = { ok: false, code: e?.code || 'ERROR', text: `⛔ ${e?.expose ? e.message : 'Не вдалося надіслати посилання'}` }
         }
+      } else if (a.type === 'switch') {
+        result = await applySwitch(a.params, staff)
       } else if (a.type === 'chat_invite') {
         const r = await deps.invites.createInvite(staff, { ...a.params, clientKey: `dp-${a.id}` })
         result = r.ok
@@ -823,8 +927,8 @@ export function registerDeskPhone(app, deps = {}) {
     }
     // Ремонт, де нічого не створено (retryable), можна підтвердити ще раз тією ж дією.
     const status = result.ok ? 'done' : result.retryable ? 'pending' : 'failed'
-    await ref.set({ status, result: { ok: !!result.ok, code: result.code || null, text: strv(result.text) }, finishedAt: nowIso() }, { merge: true })
-    return { ok: !!result.ok, code: result.code || null, text: strv(result.text), retryable: !!result.retryable }
+    await ref.set({ status, result: { ok: !!result.ok, code: result.code || null, text: strv(result.text), local: result.local || null }, finishedAt: nowIso() }, { merge: true })
+    return { ok: !!result.ok, code: result.code || null, text: strv(result.text), retryable: !!result.retryable, local: result.local || null }
   }
 
   const ttn = async (body) => {
@@ -858,6 +962,8 @@ export function registerDeskPhone(app, deps = {}) {
       notePhrases: Array.isArray(settings.notePhrases) && settings.notePhrases.length ? settings.notePhrases.map((x) => oneLine(x, 120)).filter(Boolean) : NOTE_PHRASES,
       transferTargets: transfer,
       apkVersion: apkVersionOf(settings) || null,
+      defaultCenterId: strv(settings.defaultCenterId) || null,
+      defaultParcelSize: ['small', 'big'].includes(settings.defaultParcelSize) ? settings.defaultParcelSize : null,
       siteUrl,
     }
   }
@@ -870,9 +976,189 @@ export function registerDeskPhone(app, deps = {}) {
       if (/[ыэъё]/i.test(t)) return { error: 'Текст реквізитів має бути українською', code: 'NOT_UK' }
       patch.requisitesText = t
     }
+    if (body?.defaultCenterId !== undefined) {
+      const id = strv(body.defaultCenterId).trim()
+      if (id && !(await loadCenters()).some((c) => c.id === id)) return { error: 'Невідомий сервісний центр', code: 'BAD_CENTER' }
+      patch.defaultCenterId = id || null
+    }
+    if (body?.defaultParcelSize !== undefined) patch.defaultParcelSize = ['small', 'big'].includes(body.defaultParcelSize) ? body.defaultParcelSize : null
     if (!Object.keys(patch).length) return { error: 'Нічого зберігати', code: 'EMPTY' }
     await settingsRef().set({ ...patch, updatedAt: nowIso(), updatedBy: staff.email || staff.uid }, { merge: true })
     return { saved: Object.keys(patch) }
+  }
+
+  // ---------- дії в одне натискання по поточному клієнту (слово власника 2026-12-09) ----------
+  // «Нагадати через годину» і «Перезвонити пізніше» — внутрішні, виконуються одразу (у застосунку — «Скасувати»).
+  // «SMS: реквізити» і «Створити заявку з розмови» — лише готують дію; виконує «Підтвердити» (confirm), як агент у Telegram.
+  const quick = async (body, staff) => {
+    const action = strv(body?.action)
+    if (!QUICK_ACTIONS.includes(action)) return { error: 'Невідома дія', code: 'BAD_ACTION' }
+    const e164 = phoneArg(body?.phone)
+    if (!e164) return { error: 'Невірний номер телефону', code: 'BAD_PHONE' }
+    const mac = normMac(body?.mac)
+    const nowMs = now()
+    const lookup = lookupClient ? await lookupClient(e164).catch(() => null) : null
+    const q = quickClient({ e164, lookup, siteUrl, nowMs })
+    const who = q?.name || phoneShown(e164)
+    if (action === 'remind_1h' || action === 'callback_later') {
+      const reminder = action === 'remind_1h'
+      const r = await task({
+        kind: reminder ? 'reminder' : 'callback', title: reminder ? `Зв'язатися: ${who}` : `Передзвонити: ${who}`,
+        phone: e164, clientName: q?.name || null, dueAt: reminder ? new Date(nowMs + 3600000).toISOString() : null, mac,
+      })
+      if (r.error) return r
+      return { done: true, kind: reminder ? 'reminder' : 'callback', taskId: r.id, dueAt: r.task.dueAt, text: reminder ? `Нагадування через годину: ${who}` : `У черзі передзвонів: ${who}` }
+    }
+    const settings = await loadSettings()
+    if (action === 'sms_requisites') {
+      if (!strv(settings.requisitesText).trim()) return { error: 'Текст реквізитів ще не задано — введіть його один раз (SMS → «Реквізити для оплати»).', code: 'NO_REQUISITES' }
+      const r = await prepare({ type: 'sms', phone: e164, templateId: 'requisites', mac }, staff)
+      return r.error ? r : { pending: r }
+    }
+    // Заявка з розмови: суть поломки — з резюме ІІ останньої розмови на 906; центр — типовий (system/deskPhone.defaultCenterId)
+    // або єдиний; ПІБ — із заявок/профілю; відділення НП — з останньої заявки (робить сам prepareRepair).
+    const summary = deps.summary ? await deps.summary.forPhone({ phone: e164, atMs: msOf(body?.at) || null }) : { status: 'off' }
+    if (summary.status === 'pending') return { status: 'pending', text: 'Готую резюме розмови…' }
+    const centers = await loadCenters()
+    const centerId = (centers.find((c) => c.id === strv(settings.defaultCenterId)) || (centers.length === 1 ? centers[0] : null))?.id || null
+    const full = (lookup?.requests || []).slice().sort((a, b) => msOf(b.createdAt) - msOf(a.createdAt))
+    const clientName = strv((full.find((r) => strv(r.clientName).trim()) || {}).clientName).trim() || strv(lookup?.profile?.name).trim() || q?.name || ''
+    const draft = {
+      phone: e164, clientName, centerId, parcelSize: ['small', 'big'].includes(settings.defaultParcelSize) ? settings.defaultParcelSize : null,
+      complaint: strv(summary.complaint).trim(), boat: strv(summary.boat).trim() || q?.boat || '', notifyClient: true,
+      summary: { status: summary.status, gist: summary.gist || null },
+    }
+    const needs = [...(!draft.complaint ? ['complaint'] : []), ...(!draft.centerId ? ['center'] : []), ...(!draft.clientName ? ['clientName'] : [])]
+    if (needs.length) return { needs, draft }
+    const r = await prepare({ type: 'repair', ...draft, mac }, staff)
+    if (r.error) return { needs: ['form'], draft, error: r.error }
+    return { pending: r, draft }
+  }
+
+  // ---------- перемикачі (слово власника 2026-12-09): стан видно, зміна — лише після «Підтвердити», журнал ----------
+  const gatewayRef = () => col(GATEWAY_DOC[0]).doc(GATEWAY_DOC[1])
+  const routingRef = () => col('system').doc('binotelRouting')
+  const switchState = async (mac) => {
+    const [rs, gs, ps, settings] = await Promise.all([
+      routingRef().get().catch(() => null), gatewayRef().get().catch(() => null),
+      mac ? phoneRef(mac).get().catch(() => null) : null, loadSettings(),
+    ])
+    const routingDoc = rs && rs.exists ? rs.data() : null
+    const gw = gs && gs.exists ? gs.data() || {} : {}
+    const reads = Array.isArray(gw.readsSwitches) ? gw.readsSwitches : []
+    const sw = gw.switches && typeof gw.switches === 'object' ? gw.switches : {}
+    const phone = ps && ps.exists ? ps.data() : null
+    const bot = botState(routingDoc)
+    const gwItem = (id, onText, offText) => {
+      const key = SWITCHES[id].gw
+      const v = sw[key]
+      const on = key === 'afterHoursMenu' ? v === 'on' || v === 'test' : v === true
+      return {
+        id, label: SWITCHES[id].label, on, available: reads.includes(key),
+        text: !reads.includes(key) ? 'Чекає оновлення шлюзу 901 (зараз — налаштування шлюзу)' : v == null ? 'Як у налаштуваннях шлюзу' : key === 'afterHoursMenu' && v === 'test' ? 'Лише тестовим номерам' : on ? onText : offText,
+        updatedAt: gw.updatedAt || null, updatedBy: gw.updatedBy || null,
+      }
+    }
+    const dndOn = phone?.dnd === true
+    return {
+      routingDoc,
+      list: [
+        { id: 'bot901', label: SWITCHES.bot901.label, on: bot.on, available: bot.available, text: bot.text, updatedAt: routingDoc?.updatedAt || null, updatedBy: routingDoc?.updatedBy || null },
+        gwItem('forward', 'Шлюз переводить на мобільний власника', 'Шлюз не переводить на мобільний'),
+        gwItem('night', 'Увімкнено: «натисніть 1» у неробочий час', 'Вимкнено'),
+        {
+          id: 'dnd', label: SWITCHES.dnd.label, on: dndOn, available: !!mac,
+          text: !mac ? 'Телефон не обрано' : dndOn ? `Телефон не дзвонить${reads.includes('ownerDnd') ? ', шлюз не переводить на власника' : ''}` : 'Телефон дзвонить',
+          updatedAt: phone?.dndAt || null, updatedBy: null,
+        },
+      ],
+      botOnConfig: settings.botOnConfig || null,
+    }
+  }
+  const switches = async (query) => {
+    const mac = normMac(query?.mac)
+    const st = await switchState(mac)
+    const logSnap = await col(SWITCH_LOG).where('at', '>=', new Date(now() - 30 * 86400000).toISOString()).get().catch(() => null)
+    const logList = (logSnap ? logSnap.docs.map((x) => x.data()) : []).sort((a, b) => msOf(b.at) - msOf(a.at)).slice(0, 20)
+      .map((x) => ({ switch: x.switch, label: x.label || SWITCHES[x.switch]?.label || x.switch, to: x.to, by: x.by || null, at: x.at, via: x.via || null }))
+    return { switches: st.list, log: logList }
+  }
+  const SWITCH_TEXT = {
+    bot901: (on, st) => on
+      ? `Увімкнути бота 901 для ВСІХ вхідних.\nЛінії компанії: кожен вхідний спершу приймає ШІ-бот 901 (${(st.botOnConfig?.routeId || BOT_ON_DEFAULT.routeId)}), далі — оператор 906 і голосова пошта.\nДіє з наступного дзвінка.`
+      : 'Вимкнути бота 901 для ВСІХ вхідних.\nВхідні підуть за сценарієм лінії в Binotel (без бота), як до 02.12. Імена клієнтів у Binotel лишаються.\nДіє з наступного дзвінка.',
+    forward: (on) => (on ? 'Шлюз 901 переводитиме клієнтів на ваш мобільний.' : 'Шлюз 901 НЕ переводитиме клієнтів на ваш мобільний.'),
+    night: (on) => (on ? 'Увімкнути нічне меню шлюзу 901: у неробочий час клієнт може натиснути «1» і дійти до чергового.' : 'Вимкнути нічне меню шлюзу 901: у неробочий час відповідає лише ШІ.'),
+    dnd: (on, st, gwReads) => (on
+      ? `Увімкнути «Не турбувати» на настільному телефоні: він не дзвонитиме (iPhone — дзвонитиме).${gwReads ? '\nШлюз 901 не переводитиме клієнтів на вас — запише передзвін.' : ''}`
+      : `Вимкнути «Не турбувати»: настільний телефон знову дзвонить.${gwReads ? '\nШлюз 901 знову переводить клієнтів на вас.' : ''}`),
+  }
+  const prepareSwitch = async (body, staff) => {
+    const id = strv(body?.id)
+    if (!SWITCHES[id]) return { error: 'Невідомий перемикач', code: 'BAD_SWITCH' }
+    const on = body?.on === true
+    const mac = normMac(body?.mac)
+    const st = await switchState(mac)
+    const cur = st.list.find((x) => x.id === id)
+    if (!cur.available) return { error: `${cur.label}: ${cur.text}`, code: 'UNAVAILABLE', status: 409 }
+    if (cur.on === on) return { error: `${cur.label} уже ${on ? 'увімкнено' : 'вимкнено'}`, code: 'SAME' }
+    const gwReads = await gatewayRef().get().then((g) => (g.exists && Array.isArray(g.data().readsSwitches) ? g.data().readsSwitches.includes('ownerDnd') : false)).catch(() => false)
+    const actionId = newId(16)
+    const at = now()
+    const summary = SWITCH_TEXT[id](on, st, gwReads)
+    await col(ACTIONS).doc(actionId).set({
+      id: actionId, type: 'switch', params: { id, on, mac: mac || null }, summary, mac: mac || null, uid: staff.uid,
+      status: 'pending', createdAt: new Date(at).toISOString(), expiresAt: new Date(at + ACTION_TTL_MS).toISOString(),
+      result: null, expireAt: new Date(at + 30 * 86400000),
+    })
+    return { actionId, type: 'switch', summary, expiresAt: new Date(at + ACTION_TTL_MS).toISOString() }
+  }
+  const switchLogEntry = (staff, id, from, to, mac) => ({
+    switch: id, label: SWITCHES[id].label, from, to, by: staff.email || staff.uid, uid: staff.uid, via: 'deskphone', mac: mac || null, at: nowIso(),
+  })
+  const applySwitch = async (p, staff) => {
+    const { id, on, mac } = p || {}
+    if (!SWITCHES[id]) return { ok: false, code: 'BAD_SWITCH', text: '⛔ Невідомий перемикач.' }
+    const by = `deskphone:${staff.email || staff.uid}`
+    if (id === 'bot901') {
+      const r = await adminDb.runTransaction(async (tx) => {
+        const s = await tx.get(routingRef())
+        const doc = s.exists ? s.data() : null
+        const st = botState(doc)
+        if (!st.available) return { ok: false, code: 'UNAVAILABLE', text: `⛔ ${st.text}` }
+        if (st.on === on) return { ok: true, code: 'SAME', text: `ℹ️ Бот 901 уже ${on ? 'увімкнено' : 'вимкнено'}.` }
+        let patch
+        if (on) {
+          const settingsSnap = await tx.get(settingsRef())
+          const saved = settingsSnap.exists ? settingsSnap.data().botOnConfig : null
+          const cfg = saved && saved.mode && saved.mode !== 'passthrough' ? saved : BOT_ON_DEFAULT
+          patch = { scope: 'all', mode: cfg.mode, routeId: cfg.routeId || BOT_ON_DEFAULT.routeId, routeType: cfg.routeType || 'route' }
+        } else {
+          // Запам'ятати, як було «увімкнено» — щоб «Увімкнути» повернуло той самий сценарій.
+          if (st.routing && st.routing.mode !== 'passthrough') tx.set(settingsRef(), { botOnConfig: { ...st.routing, scope: 'all' }, updatedAt: nowIso() }, { merge: true })
+          patch = { mode: 'passthrough' }
+        }
+        tx.set(routingRef(), { ...patch, updatedAt: nowIso(), updatedBy: by }, { merge: true })
+        tx.set(col(SWITCH_LOG).doc(), { ...switchLogEntry(staff, id, st.routing, { ...st.routing, ...patch }, mac), to: on })
+        return { ok: true, code: 'SWITCHED', text: on ? '✅ Бот 901 увімкнено: усі вхідні — через бота (з наступного дзвінка).' : '✅ Бот 901 вимкнено: вхідні — за сценарієм лінії (з наступного дзвінка).' }
+      })
+      return r
+    }
+    const key = SWITCHES[id].gw
+    const r = await adminDb.runTransaction(async (tx) => {
+      const g = await tx.get(gatewayRef())
+      const gw = g.exists ? g.data() || {} : {}
+      const reads = Array.isArray(gw.readsSwitches) ? gw.readsSwitches : []
+      const sw = gw.switches && typeof gw.switches === 'object' ? gw.switches : {}
+      if (id !== 'dnd' && !reads.includes(key)) return { ok: false, code: 'UNAVAILABLE', text: '⛔ Шлюз 901 ще не читає цей перемикач — нічого не змінено.' }
+      const value = key === 'afterHoursMenu' ? (on ? 'on' : 'off') : on
+      if (id !== 'dnd' || reads.includes(key)) tx.set(gatewayRef(), { switches: { ...sw, [key]: value }, updatedAt: nowIso(), updatedBy: by }, { merge: true })
+      if (id === 'dnd' && mac) tx.set(phoneRef(mac), { dndWanted: on, dndWantedAt: nowIso() }, { merge: true })
+      tx.set(col(SWITCH_LOG).doc(), { ...switchLogEntry(staff, id, sw[key] ?? null, value, mac), to: on })
+      return { ok: true, code: 'SWITCHED', text: id === 'dnd' ? (on ? '✅ «Не турбувати» увімкнено.' : '✅ «Не турбувати» вимкнено.') : `✅ ${SWITCHES[id].label}: ${on ? 'увімкнено' : 'вимкнено'}.` }
+    })
+    // DND самого телефона вмикає застосунок командою Action URI (DNDOn/DNDOff) — підказка йому.
+    return id === 'dnd' && r.ok ? { ...r, local: on ? 'DNDOn' : 'DNDOff' } : r
   }
 
   // ---------- нагадування в Telegram і прибирання ----------
@@ -955,8 +1241,9 @@ export function registerDeskPhone(app, deps = {}) {
       }
     })
 
-    // Автонастройка: будь-який *.cfg — однаковий вміст; APK — з Cloud Storage.
-    app.get('/api/deskphone/p/:token/:file', phoneLimiter, tokenGate, async (req, res) => {
+    // Автонастройка: будь-який *.cfg — однаковий вміст; APK — з Cloud Storage. /p/<токен>/<режим>/<файл> — аварійні
+    // режими (nolauncher, rollback); system/deskPhone.provisionMode — те саме для звичайної адреси (без участі власника).
+    const provision = async (req, res, pathMode) => {
       const file = strv(req.params.file)
       const base = `${/^localhost|^127\./.test(strv(req.get('host'))) ? 'http' : 'https'}://${req.get('host')}`
       if (/^[\w.-]{1,80}\.cfg$/i.test(file)) {
@@ -970,8 +1257,10 @@ export function registerDeskPhone(app, deps = {}) {
         const settings = await loadSettings()
         const ver = apkVersionOf(settings)
         const apkFile = `runferry-crm${ver ? `-${ver}` : ''}.apk`
+        const docMode = PROVISION_MODES.includes(settings.provisionMode) ? settings.provisionMode : 'normal'
+        const mode = pathMode || docMode
         res.set('Cache-Control', 'no-store')
-        return res.type('text/plain').send(buildProvisionConfig({ base, token: TOKEN, apkFile, appVersion: ver, pmSpecial: PM_SPECIAL, extra: strv(settings.provisionExtra) }))
+        return res.type('text/plain').send(buildProvisionConfig({ base, token: TOKEN, apkFile, appVersion: ver, pmSpecial: PM_SPECIAL, extra: mode === 'rollback' ? '' : strv(settings.provisionExtra), mode }))
       }
       if (/^runferry-crm(-[\d.]+)?\.apk$/.test(file)) {
         if (!deps.getApk) return res.status(404).type('text/plain').send('no apk')
@@ -990,6 +1279,12 @@ export function registerDeskPhone(app, deps = {}) {
         }
       }
       return res.status(404).type('text/plain').send('not found')
+    }
+    app.get('/api/deskphone/p/:token/:file', phoneLimiter, tokenGate, (req, res) => provision(req, res, null))
+    app.get('/api/deskphone/p/:token/:mode/:file', phoneLimiter, tokenGate, (req, res) => {
+      const mode = strv(req.params.mode)
+      if (!['nolauncher', 'rollback'].includes(mode)) return res.status(404).type('text/plain').send('not found')
+      return provision(req, res, mode)
     })
 
     // Ім'я для Asterisk (посередник лінії 906): text/plain, '' — номер не наш.
@@ -998,9 +1293,11 @@ export function registerDeskPhone(app, deps = {}) {
       if (!PBX_TOKEN) return res.status(503).type('text/plain').send('')
       const m = strv(req.get('authorization')).match(/^Bearer\s+(\S+)$/i)
       if (!m || !safeEqual(m[1], PBX_TOKEN)) return res.status(403).type('text/plain').send('')
-      const e164 = normPhone(remoteNumber(req.query.number).raw)
-      if (!e164 || !lookupClient) return res.type('text/plain; charset=utf-8').send('')
+      const rn = remoteNumber(req.query.number)
       try {
+        // Перевід від бота (номер = внутрішня лінія) — клієнт, який зараз іде на стіл (Binotel online-calls).
+        const e164 = rn.phone || normPhone(rn.raw) || (rn.internal ? (await resolveTransfer(rn.internal, { retries: 0 }))?.phone || '' : '')
+        if (!e164 || !lookupClient) return res.type('text/plain; charset=utf-8').send('')
         const lookup = await lookupClient(e164)
         res.type('text/plain; charset=utf-8').send(callerNameText(quickClient({ e164, lookup, siteUrl, nowMs: now() })))
       } catch (e) {
@@ -1022,6 +1319,9 @@ export function registerDeskPhone(app, deps = {}) {
     app.post('/api/deskphone/ttn', appLimiter, route((req) => ttn(req.body)))
     app.get('/api/deskphone/meta', appLimiter, route(() => meta()))
     app.post('/api/deskphone/settings', appLimiter, route((req, staff) => saveSettings(req.body, staff)))
+    app.post('/api/deskphone/quick', appLimiter, route((req, staff) => quick(req.body, staff)))
+    app.get('/api/deskphone/switches', appLimiter, route((req) => switches(req.query)))
+    app.post('/api/deskphone/switches/prepare', appLimiter, route((req, staff) => prepareSwitch(req.body, staff)))
 
     // Cloud Scheduler щохвилини (x-admin-token = PAYMENTS_ADMIN_TOKEN) або власник.
     app.post('/api/deskphone/tick', async (req, res) => {
@@ -1036,7 +1336,7 @@ export function registerDeskPhone(app, deps = {}) {
     })
   }
 
-  return { handleEvent, tick, home, card, prepare, confirm, task, note, search, meta, phones }
+  return { handleEvent, tick, home, card, prepare, confirm, task, note, search, meta, phones, quick, switches, prepareSwitch }
 }
 
 export default registerDeskPhone

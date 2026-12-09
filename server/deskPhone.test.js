@@ -4,7 +4,7 @@ import express from 'express'
 import { Readable } from 'node:stream'
 import {
   normMac, remoteNumber, parseEvent, applyEvent, callKeyOf, quickClient, callerNameText, buildProvisionConfig,
-  buildHome, staleCurrent, templateText, registerDeskPhone, DEFAULT_SMS_TEMPLATES, reminderText,
+  buildHome, staleCurrent, templateText, registerDeskPhone, DEFAULT_SMS_TEMPLATES, reminderText, pickTransferred, botState,
 } from './deskPhone.js'
 import { pickConversation, makeDeskSummary } from './deskPhoneSummary.js'
 
@@ -502,5 +502,172 @@ test('кораблики в картці: модель із заявки і та
   try {
     const r = await fetch(`${base}/api/deskphone/card`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ phone: PHONE }) }).then((x) => x.json())
     assert.deepEqual(r.data.boats.map((b) => [b.model, b.serial, b.source]), [['Runferry X', null, 'request'], ['solo v2', 'RF-777', 'order']])
+  } finally { close() }
+})
+
+
+test('перевід від бота 901: клієнт — з Binotel online-calls (дзвінок на лінії стола 906, інакше єдиний на 901)', () => {
+  const online = [
+    { generalCallID: '1', externalNumber: '0661112233', internalNumber: '906', startTime: String(NOW / 1000 - 60), disposition: 'CALLING' },
+    { generalCallID: '2', externalNumber: '0671234567', internalNumber: '901', startTime: String(NOW / 1000 - 30), disposition: 'ONLINE' },
+  ]
+  assert.deepEqual(pickTransferred(online, { internal: '901', nowMs: NOW }), { phone: PHONE, gcid: '1', via: '901' })
+  assert.deepEqual(pickTransferred(online.slice(1), { internal: '901', nowMs: NOW }), { phone: '+380671234567', gcid: '2', via: '901' })
+  assert.equal(pickTransferred([...online.slice(1), { ...online[1], generalCallID: '3', externalNumber: '0501112233' }], { internal: '901', nowMs: NOW }), null, 'двоє на 901 — не вгадуємо')
+  assert.equal(pickTransferred([], { internal: '901', nowMs: NOW }), null)
+})
+
+test('стіл: вхідний від 901 — сервер знаходить клієнта; caller-name на 901 — те саме; DND з телефона — стан і журнал', async () => {
+  const db = memDb()
+  const online = [{ generalCallID: '7777', externalNumber: '0661112233', internalNumber: '906', startTime: String(NOW / 1000 - 40), disposition: 'CALLING' }]
+  let calls = 0
+  const binotel = async (method, body, opts) => { calls += 1; assert.equal(method, 'stats/online-calls'); assert.equal(opts.priority, 1); return { callDetails: online } }
+  const { base, close } = await serve({
+    adminDb: db, env: env(), now: () => NOW, getBinotel: () => binotel, sleep: async () => {},
+    lookupClient: async (p) => (p === PHONE ? LOOKUP : { requests: [], orders: [], profile: null }),
+  })
+  try {
+    const r = await fetch(`${base}/api/deskphone/e/${TOKEN}?e=incoming_call&mac=${MAC}&cid=t901&remote=sip:901@sip.runferry.com&display=901`)
+    assert.equal(r.status, 200)
+    const cur = db._get(`deskPhones/${MAC}`).current
+    assert.equal(cur.phone, PHONE)
+    assert.equal(cur.via, '901')
+    assert.equal(cur.gcid, '7777')
+    assert.equal(cur.client.name, 'Петренко Іван')
+    assert.equal(cur.clientLoaded, true)
+    const name = await fetch(`${base}/api/deskphone/caller-name?number=901`, { headers: { authorization: `Bearer ${PBX}` } }).then((x) => x.text())
+    assert.equal(name, 'Петренко Іван · №558')
+    assert.equal(calls, 1, 'online-calls — з кешу 3 с')
+    // DND з телефона.
+    await fetch(`${base}/api/deskphone/e/${TOKEN}?e=dnd_on&mac=${MAC}`)
+    await fetch(`${base}/api/deskphone/e/${TOKEN}?e=dnd_on&mac=${MAC}`)
+    assert.equal(db._get(`deskPhones/${MAC}`).dnd, true)
+    assert.equal(db._keys('switchLog/').length, 1, 'той самий стан — без другого запису')
+    await fetch(`${base}/api/deskphone/e/${TOKEN}?e=dnd_off&mac=${MAC}`)
+    assert.equal(db._get(`deskPhones/${MAC}`).dnd, false)
+    assert.equal(db._keys('switchLog/').length, 2)
+  } finally { close() }
+})
+
+test('дії в одне натискання: нагадати через годину і передзвонити — одразу; реквізити і заявка з розмови — через «Підтвердити»', async () => {
+  const db = memDb({ 'serviceRequests/sr-new': { ...LOOKUP.requests[1] } })
+  const agent = fakeAgent()
+  let summary = { status: 'pending' }
+  const { base, close } = await serve({
+    adminDb: db, env: env(), now: () => NOW, agent, verify: async () => owner,
+    lookupClient: async () => LOOKUP, summary: { forPhone: async () => summary },
+  })
+  const q = (body) => fetch(`${base}/api/deskphone/quick`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ phone: PHONE, mac: MAC, ...body }) }).then(async (r) => ({ status: r.status, body: await r.json() }))
+  try {
+    let r = await q({ action: 'remind_1h' })
+    assert.equal(r.body.data.done, true)
+    const t1 = db._get(`botTasks/${r.body.data.taskId}`)
+    assert.equal(t1.kind, 'reminder')
+    assert.equal(t1.dueAt, new Date(NOW + 3600000).toISOString())
+    assert.match(t1.title, /Петренко Іван/)
+    r = await q({ action: 'callback_later' })
+    assert.equal(db._get(`botTasks/${r.body.data.taskId}`).callback, true)
+    r = await q({ action: 'sms_requisites' })
+    assert.equal(r.status, 400)
+    assert.equal(r.body.error.code, 'NO_REQUISITES')
+    await db.collection('system').doc('deskPhone').set({ requisitesText: 'ФОП Іваненко, IBAN UA00' }, { merge: true })
+    r = await q({ action: 'sms_requisites' })
+    assert.ok(r.body.data.pending.actionId)
+    assert.match(r.body.data.pending.summary, /IBAN UA00/)
+    assert.equal(agent.applied.length, 0, 'до «Підтвердити» нічого не надіслано')
+    // Заявка з розмови: резюме ще готується → «pending»; готове, центр один → дія на підтвердження.
+    r = await q({ action: 'repair_from_call' })
+    assert.equal(r.body.data.status, 'pending')
+    summary = { status: 'none' }
+    r = await q({ action: 'repair_from_call' })
+    assert.deepEqual(r.body.data.needs, ['complaint'])
+    assert.equal(r.body.data.draft.centerId, 'c1')
+    assert.equal(r.body.data.draft.clientName, 'Петренко Іван')
+    summary = { status: 'done', complaint: 'Не працює кермо', boat: 'Solo V2', gist: 'Кермо' }
+    r = await q({ action: 'repair_from_call' })
+    assert.ok(r.body.data.pending.actionId)
+    assert.equal(r.body.data.draft.complaint, 'Не працює кермо')
+    assert.equal(r.body.data.draft.boat, 'Solo V2')
+    assert.equal((await q({ action: 'hack' })).status, 400)
+  } finally { close() }
+})
+
+test('перемикачі: бот 901 — стан, «Підтвердити», журнал, той самий сценарій назад; шлюз — лише коли він читає; DND — команда телефону', async () => {
+  const ROUTING = { enabled: true, scope: 'all', mode: 'route', routeId: 124749, routeType: 'route', knownRoutes: { 124749: 'бот' } }
+  assert.equal(botState(ROUTING).on, true)
+  assert.equal(botState({ ...ROUTING, mode: 'passthrough' }).on, false)
+  assert.equal(botState({ ...ROUTING, scope: 'test' }).on, false)
+  assert.equal(botState({ ...ROUTING, enabled: false }).available, false)
+  assert.equal(botState(null).available, false)
+  const db = memDb({ 'system/binotelRouting': ROUTING, [`deskPhones/${MAC}`]: { mac: MAC, dnd: false } })
+  const { base, close } = await serve({ adminDb: db, env: env(), now: () => NOW, agent: fakeAgent(), verify: async () => owner })
+  const post = (path, body) => fetch(`${base}/api/deskphone/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }))
+  const state = async () => (await fetch(`${base}/api/deskphone/switches?mac=${MAC}`).then((x) => x.json())).data
+  try {
+    let st = await state()
+    assert.deepEqual(st.switches.map((x) => [x.id, x.on, x.available]), [['bot901', true, true], ['forward', false, false], ['night', false, false], ['dnd', false, true]])
+    assert.equal((await post('switches/prepare', { id: 'bot901', on: true })).body.error.code, 'SAME')
+    let r = await post('switches/prepare', { id: 'bot901', on: false, mac: MAC })
+    assert.match(r.body.data.summary, /Вимкнути бота 901/)
+    assert.equal(db._get('system/binotelRouting').mode, 'route', 'до «Підтвердити» нічого не змінено')
+    r = await post('confirm', { actionId: r.body.data.actionId })
+    assert.equal(r.body.data.ok, true)
+    const off = db._get('system/binotelRouting')
+    assert.equal(off.mode, 'passthrough')
+    assert.equal(off.scope, 'all')
+    assert.equal(off.knownRoutes[124749], 'бот', 'інші поля документа не чіпаємо')
+    assert.match(off.updatedBy, /^deskphone:admin@runferry\.de$/)
+    assert.equal(db._get('system/deskPhone').botOnConfig.routeId, 124749)
+    st = await state()
+    assert.equal(st.switches[0].on, false)
+    assert.equal(st.log[0].switch, 'bot901')
+    assert.equal(st.log[0].to, false)
+    assert.equal(st.log[0].by, 'admin@runferry.de')
+    r = await post('switches/prepare', { id: 'bot901', on: true })
+    await post('confirm', { actionId: r.body.data.actionId })
+    const on = db._get('system/binotelRouting')
+    assert.deepEqual([on.scope, on.mode, on.routeId], ['all', 'route', 124749])
+    // Шлюз ще не читає перемикачі — відмова без змін.
+    assert.equal((await post('switches/prepare', { id: 'night', on: true })).status, 409)
+    await db.collection('system').doc('voiceGateway').set({ readsSwitches: ['afterHoursMenu', 'forwardToMobile', 'ownerDnd'], switches: { forwardToMobile: true } })
+    st = await state()
+    assert.deepEqual(st.switches.slice(1, 3).map((x) => [x.id, x.on, x.available]), [['forward', true, true], ['night', false, true]])
+    r = await post('switches/prepare', { id: 'night', on: true })
+    await post('confirm', { actionId: r.body.data.actionId })
+    assert.equal(db._get('system/voiceGateway').switches.afterHoursMenu, 'on')
+    assert.equal(db._get('system/voiceGateway').switches.forwardToMobile, true, 'сусідній перемикач не стерто')
+    // DND: дія повертає команду телефону; шлюз отримує ownerDnd.
+    r = await post('switches/prepare', { id: 'dnd', on: true, mac: MAC })
+    assert.match(r.body.data.summary, /не переводитиме/)
+    r = await post('confirm', { actionId: r.body.data.actionId })
+    assert.equal(r.body.data.local, 'DNDOn')
+    assert.equal(db._get('system/voiceGateway').switches.ownerDnd, true)
+    assert.equal(db._get(`deskPhones/${MAC}`).dndWanted, true)
+    assert.equal(db._keys('switchLog/').length, 4)
+  } finally { close() }
+})
+
+test('аварійні режими автонастройки: nolauncher — штатний робочий стіл; rollback — прибрати застосунок і події; режим тримається', async () => {
+  const n = buildProvisionConfig({ base: 'https://a', token: TOKEN, mode: 'nolauncher' })
+  assert.match(n, new RegExp(`static\\.auto_provision\\.server\\.url = https://a/api/deskphone/p/${TOKEN}/nolauncher/\\n`))
+  assert.match(n, /\nfeatures\.launcher_default = \n/)
+  assert.match(n, /app\.install_url = /)
+  assert.match(n, /action_url\.incoming_call = https:/)
+  const r = buildProvisionConfig({ base: 'https://a', token: TOKEN, mode: 'rollback' })
+  assert.match(r, new RegExp(`static\\.auto_provision\\.server\\.url = https://a/api/deskphone/p/${TOKEN}/rollback/\\n`))
+  assert.match(r, /\napp\.uninstall = com\.runferry\.deskphone\n/)
+  assert.doesNotMatch(r, /app\.install_url|pm\.version/)
+  assert.match(r, /\naction_url\.incoming_call = \n/)
+  const db = memDb({ 'system/deskPhone': { provisionMode: 'rollback' } })
+  const { base, close } = await serve({ adminDb: db, env: env(), now: () => NOW })
+  try {
+    assert.match(await (await fetch(`${base}/api/deskphone/p/${TOKEN}/y000000000000.cfg`)).text(), /app\.uninstall/, 'режим із документа — для звичайної адреси')
+    assert.match(await (await fetch(`${base}/api/deskphone/p/${TOKEN}/nolauncher/${MAC}.cfg`)).text(), /режим nolauncher/)
+    assert.equal((await fetch(`${base}/api/deskphone/p/${TOKEN}/evil/${MAC}.cfg`)).status, 404)
+    assert.equal((await fetch(`${base}/api/deskphone/p/bad/rollback/${MAC}.cfg`)).status, 403)
+    // Сирі значення події — для перевірки на телефоні.
+    await fetch(`${base}/api/deskphone/e/${TOKEN}?e=incoming_call&mac=${MAC}&cid=abc@1.2.3.4&remote=sip:0661112233@sip.runferry.com&display=Ivan`)
+    assert.equal(db._get(`deskPhones/${MAC}`).lastRaw.remote, 'sip:0661112233@sip.runferry.com')
+    assert.equal(db._get(`deskPhones/${MAC}/calls/${callKeyOf('abc@1.2.3.4')}`).raw.cid, 'abc@1.2.3.4')
   } finally { close() }
 })

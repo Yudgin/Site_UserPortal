@@ -62,6 +62,8 @@ const docs = {
   'clientHistory/hn_demo1': { phone: IVAN, at: ago(1440), kind: 'note', sub: 'staff', text: 'Клієнт просив дзвонити після 18:00', author: { name: 'Власник' }, source: { sys: 'staffbot' }, visibility: 'staff', hidden: null },
   'clientHistory/nt_demo2': { phone: IVAN, at: ago(2 * 1440), kind: 'message', sub: 'sms', text: 'SMS: RunFerry: ТТН для відправки кораблика Новою Поштою до сервісу: 20450000000001.', author: { name: 'Власник' }, source: { sys: 'notify' }, visibility: 'staff', hidden: null },
   'callResults/cr-demo-1': { phone: IVAN, resultText: 'Домовились: відправить кораблик у понеділок', operatorName: 'Оператор', createdAt: ago(296) },
+  // Маршрутизація Binotel як у бою на 2026-12-09 (бот 901 для всіх) — для перемикача «Бот 901».
+  'system/binotelRouting': { enabled: true, scope: 'all', mode: 'route', routeId: 124749, routeType: 'route', testNumbers: [], knownRoutes: { 124749: 'ШІ-бот 901 → оператор 906 → голосова пошта' } },
 }
 
 const batch = db.batch()
