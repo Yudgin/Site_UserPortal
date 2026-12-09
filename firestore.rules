@@ -381,6 +381,17 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Настільний телефон власника (server/deskPhone.js, §42): стан дзвінка й журнал пише лише backend (Action URL
+    // телефона), застосунок runferry-deskphone під входом власника лише слухає. Дії — через сервер.
+    match /deskPhones/{mac} {
+      allow read: if isPriceAdmin();
+      allow write: if false;
+      match /calls/{key} {
+        allow read: if isPriceAdmin();
+        allow write: if false;
+      }
+    }
+
     // Deny all other access by default
     match /{document=**} {
       allow read, write: if false;

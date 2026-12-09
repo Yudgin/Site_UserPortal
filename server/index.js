@@ -32,6 +32,11 @@ import { registerBinotelCalls } from './binotelCalls.js'
 import { registerBinotelWebhook } from './binotelWebhook.js'
 import { registerCallFeed } from './callFeed.js'
 import { registerClientCard } from './clientCard.js'
+import { registerDeskPhone } from './deskPhone.js'
+import { makeDeskSummary } from './deskPhoneSummary.js'
+import { createStaffAgent } from './staffAgent.js'
+import { createStaffBotCore, phoneVariants as staffPhoneVariants } from './staffBotCore.js'
+import { getStorage } from 'firebase-admin/storage'
 import { registerIncomingRefresh } from './incomingRefresh.js'
 import { registerOnecSync } from './onecSync.js'
 import { registerNpAccount } from './novaPoshtaAccount.js'
@@ -1258,7 +1263,7 @@ registerUserProfiles(app, { adminDb })
 const { notifyClient } = registerNotifications(app, { adminDb, senders: messengerSenders, sendSms, siteUrl: SITE_URL })
 // Повторне посилання на сторінку заявки (/serviceshare/<GUID 1С>) через notifyClient: ШІ голосового шлюзу
 // (POST /api/voice-gateway/resend-link, Bearer VOICE_GATEWAY_TOKEN) і співробітник (POST /api/service-requests/:id/resend-link).
-registerRequestLink(app, { adminDb, notifyClient, siteUrl: SITE_URL })
+const requestLink = registerRequestLink(app, { adminDb, notifyClient, siteUrl: SITE_URL })
 // Приглашение в чат с ИИ по теме: POST /api/chat-invites (персонал) — тема по-украински, первое сообщение ИИ,
 // ссылка ${SITE_URL}/c/<id> и SMS; POST /api/chat-invites/open — отметка «відкрито». Из бота — chatInviteActions.createInvite.
 chatInviteActions = registerChatInvites(app, {
@@ -1311,7 +1316,33 @@ if (process.env.BINOTEL_KEY && process.env.BINOTEL_SECRET) {
   registerFmcCalls(app, { adminDb })
 }
 // Картка клієнта (/client/380…, посилання з журналу дзвінків у Telegram): POST /api/clients/card, GET /api/clients/recording/:gcid.
-registerClientCard(app, { adminDb, siteUrl: SITE_URL, getBinotel: () => binotelQueue, loadFeedSettings: () => callFeed.loadSettings() })
+const clientCard = registerClientCard(app, { adminDb, siteUrl: SITE_URL, getBinotel: () => binotelQueue, loadFeedSettings: () => callFeed.loadSettings() })
+// Настільний телефон власника Yealink T88W Pro — «міні-CRM» (§42, застосунок Runferry/runferry-deskphone): Action URL
+// телефона → deskPhones/{mac}.current, автонастройка й APK (/api/deskphone/p/<DESKPHONE_TOKEN>/…), ім'я клієнта для
+// Asterisk 906 (caller-name, DESKPHONE_PBX_TOKEN), маршрути застосунку (лише власник). Дії — тим самим агентом, що
+// в Telegram (staffAgent.js), але з позначкою «настільний телефон»: заявки sr-dp-…, нотатки sys 'deskphone'.
+if (adminDb) {
+  const deskCore = createStaffBotCore({ adminDb, anthropic, AI_MODEL, buildUsage, mergeConsecutiveMessages, siteUrl: SITE_URL, notifyClient })
+  const deskAgent = createStaffAgent({
+    adminDb, siteUrl: SITE_URL, findRequests: deskCore.findRequests, phoneVariants: staffPhoneVariants, notifyClient,
+    via: 'deskphone', idPrefix: 'sr-dp', keyPrefix: 'dp', smsSource: 'deskphone',
+    noteSource: (p) => ({ sys: 'deskphone', coll: 'deskPhones', id: p.chatId || null }),
+  })
+  const apkBucket = process.env.DESKPHONE_APK_BUCKET || `${FIREBASE_PROJECT_ID}.firebasestorage.app`
+  registerDeskPhone(app, {
+    adminDb, siteUrl: SITE_URL, agent: deskAgent, findRequests: deskCore.findRequests, loadCard: clientCard.loadCard,
+    resendRequestLink: requestLink.resendRequestLink, invites: chatInviteActions, npRequest,
+    loadFeedSettings: () => callFeed.loadSettings(),
+    summary: makeDeskSummary({ adminDb, getBinotel: () => binotelQueue, anthropic, loadFeedSettings: () => callFeed.loadSettings() }),
+    getApk: async (object) => {
+      const file = getStorage().bucket(apkBucket).file(object)
+      const [exists] = await file.exists()
+      if (!exists) return null
+      const [meta] = await file.getMetadata()
+      return { stream: file.createReadStream(), size: Number(meta.size) || 0 }
+    },
+  })
+}
 // Вебхуки АТС Binotel: POST /api/binotel/call-settings (apiCallSettings — сейчас через 1С-прокси, потом
 // напрямую). Ответ {customerData, routeData} по нашей базе; маршрутизацию переключает Firestore
 // system/binotelRouting. Токен BINOTEL_WEBHOOK_TOKEN (Secret Manager binotel-webhook-token).

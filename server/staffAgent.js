@@ -61,18 +61,29 @@ export const fmtPhone = (p) => {
   return m ? `+380 ${m[1]} ${m[2]} ${m[3]} ${m[4]}` : String(p || '')
 }
 // Номер нашої заявки з бота: sr-tg-261201-K7QX (дата за Києвом + 4 знаки) — читається вголос і в SMS.
-export const repairRequestId = (d = new Date()) => {
+// З настільного телефона (deskPhone.js) — префікс sr-dp.
+export const repairRequestId = (d = new Date(), prefix = 'sr-tg') => {
   const ymd = kyivDay(d).replace(/-/g, '').slice(2)
   const tail = crypto.randomBytes(4).readUInt32BE(0).toString(36).toUpperCase().padStart(4, '0').slice(-4)
-  return `sr-tg-${ymd}-${tail}`
+  return `${prefix}-${ymd}-${tail}`
 }
 const norm = (s) => String(s || '').toLowerCase().replace(/[ʼ’'`]/g, '').replace(/\s+/g, ' ').trim()
 const oneText = (v, max) => String(v ?? '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim().slice(0, max + 1)
 const isUaMobile = (p) => /^\+380\d{9}$/.test(String(p || ''))
 
-// deps: { adminDb, notifyClient?, siteUrl, findRequests, phoneVariants, resolveFop?, np? }
+// deps: { adminDb, notifyClient?, siteUrl, findRequests, phoneVariants, resolveFop?, np? } і звідки дії (типово — бот
+// співробітників): via (createdVia заявки), idPrefix (номер заявки), keyPrefix (ключ SMS у журналі), smsSource
+// (meta.source SMS), noteSource(params) → source нотатки в стрічці. Настільний телефон власника (deskPhone.js) —
+// via 'deskphone', idPrefix 'sr-dp', keyPrefix 'dp', smsSource 'deskphone', source {sys: 'deskphone', coll: 'deskPhones', id: mac}.
 export function createStaffAgent(deps) {
   const { adminDb, findRequests, phoneVariants } = deps
+  const VIA = deps.via || 'telegram-bot'
+  const ID_PREFIX = deps.idPrefix || 'sr-tg'
+  const ID_RE = new RegExp(`^${ID_PREFIX}-\\d{6}-[0-9A-Z]{4}$`)
+  const KEY_PREFIX = deps.keyPrefix || 'tg'
+  const SMS_SOURCE = deps.smsSource || 'staff-bot'
+  // sys 'staffbot' — бот співробітників (схема стрічки); path у схемі — лише шлях до документа-джерела, тут його немає.
+  const noteSource = deps.noteSource || ((p) => ({ sys: 'staffbot', coll: 'staffBotSessions', id: p.chatId || null }))
   const notifyClient = typeof deps.notifyClient === 'function' ? deps.notifyClient : null
   const resolveFop = deps.resolveFop || getFop
   const np = deps.np || npCall
@@ -261,7 +272,7 @@ export function createStaffAgent(deps) {
     let rec
     let threw = false
     try {
-      rec = await notifyClient({ event: 'custom', smsOnly: true, phone, text, serviceRequestId: requestId || null, by: staff.email || staff.uid, clientKey, meta: { source: 'staff-bot' } })
+      rec = await notifyClient({ event: 'custom', smsOnly: true, phone, text, serviceRequestId: requestId || null, by: staff.email || staff.uid, clientKey, meta: { source: SMS_SOURCE } })
     } catch (e) {
       threw = true
       rec = { status: 'failed', error: (e && e.message) || 'помилка надсилання' }
@@ -501,7 +512,7 @@ export function createStaffAgent(deps) {
     const cost = normalizeCost(p.declaredValue)
     const payerIsSender = senderIsClient || tpl.payerType === 'sender'
     const boat = oneText(p.boat, 120)
-    const requestId = repairRequestId()
+    const requestId = repairRequestId(new Date(), ID_PREFIX)
     const smsPreview = REPAIR_SMS_TEMPLATE.replace('{ttn}', '<номер ТТН>')
     const route = senderIsClient && addr
       ? `відправник — клієнт: ${addr.cityName}, ${addr.warehouseName}${addr.fromRequest ? ` (з заявки ${addr.fromRequest})` : ''}`
@@ -566,8 +577,7 @@ export function createStaffAgent(deps) {
     const ref = col('clientHistory').doc(p.entryId)
     const entry = historyEntry({
       phone: p.phone, kind: 'note', sub: 'staff', text: p.text, author: authorOf(staff),
-      // sys 'staffbot' — бот співробітників (схема стрічки); path у схемі — лише шлях до документа-джерела, тут його немає.
-      source: { sys: 'staffbot', coll: 'staffBotSessions', id: p.chatId || null }, requestId: p.requestId,
+      source: noteSource(p), requestId: p.requestId,
     })
     const created = await adminDb.runTransaction(async (tx) => {
       const s = await tx.get(ref)
@@ -583,7 +593,7 @@ export function createStaffAgent(deps) {
   const applySms = async (staff, action) => {
     const p = action.params || {}
     if (!isUaMobile(p.phone) || !p.text) return fail('INVALID', 'Пошкоджена дія — опишіть SMS ще раз.')
-    const rec = await sendSmsNow({ staff, phone: p.phone, text: p.text, requestId: p.requestId, clientKey: `tg-${action.id}` })
+    const rec = await sendSmsNow({ staff, phone: p.phone, text: p.text, requestId: p.requestId, clientKey: `${KEY_PREFIX}-${action.id}` })
     if (rec.status === 'limit') return fail('LIMIT', `SMS не надіслано: ${rec.error}.`)
     // Той самий ключ уже надіслано або саме надсилається іншим викликом (журнал notifications ідемпотентний).
     if (rec.skipped) return { ok: true, code: 'DUPLICATE', text: 'ℹ️ Це SMS уже надіслано (або саме надсилається) — повторно не надсилаю.' }
@@ -597,7 +607,7 @@ export function createStaffAgent(deps) {
   const applyRepair = async (staff, action) => {
     const p = action.params || {}
     const id = String(p.requestId || '')
-    if (!/^sr-tg-\d{6}-[0-9A-Z]{4}$/.test(id) || !isUaMobile(p.phone) || !p.centerId || !p.templateId) return fail('INVALID', 'Пошкоджена дія — опишіть ремонт ще раз.')
+    if (!ID_RE.test(id) || !isUaMobile(p.phone) || !p.centerId || !p.templateId) return fail('INVALID', 'Пошкоджена дія — опишіть ремонт ще раз.')
     const link = requestLink(id)
     // Шаблон і ФОП — свіжі: між пропозицією й підтвердженням їх могли вимкнути.
     const tpl = await getDoc('npTemplates', p.templateId)
@@ -612,7 +622,7 @@ export function createStaffAgent(deps) {
     const now = nowIso()
     const addr = p.client || null
     const doc = {
-      id, createdAt: now, updatedAt: now, createdBy: staff.email || staff.uid, createdVia: 'telegram-bot', createdByUid: staff.uid,
+      id, createdAt: now, updatedAt: now, createdBy: staff.email || staff.uid, createdVia: VIA, createdByUid: staff.uid,
       status: 'new', sessionId: null, externalRequestId: null,
       clientName: p.clientName, clientPhone: p.phone, serviceCenterId: p.centerId,
       ...(addr ? { clientCityRef: addr.cityRef, clientCityName: addr.cityName, clientWarehouseRef: addr.warehouseRef, clientWarehouseName: addr.warehouseName } : {}),
@@ -638,7 +648,7 @@ export function createStaffAgent(deps) {
     }
     if (step.limit) return fail('LIMIT', `Денний ліміт створення ремонтів через бота (${LIMITS.repairsPerDay}) вичерпано — нічого не створено.`)
     // Чужа заявка з тим самим номером (збіг випадкового хвоста) — не «дубль», а відмова без змін.
-    if (step.existing && (step.existing.createdVia !== 'telegram-bot' || step.existing.clientPhone !== p.phone)) {
+    if (step.existing && (step.existing.createdVia !== VIA || step.existing.clientPhone !== p.phone)) {
       return fail('ID_COLLISION', 'Номер заявки збігся з іншою заявкою — нічого не створено. Опишіть ремонт ще раз.')
     }
     if (step.existing) {
@@ -654,7 +664,7 @@ export function createStaffAgent(deps) {
           const s = await tx.get(srRef)
           const c = await tx.get(cRef)
           const cur = s.exists ? s.data() : null
-          if (!cur || cur.createdVia !== 'telegram-bot' || cur.waybillNumber) return
+          if (!cur || cur.createdVia !== VIA || cur.waybillNumber) return
           tx.delete(srRef)
           if (step.created && c.exists) tx.set(cRef, { count: Math.max(0, (Number(c.data().count) || 0) - 1), updatedAt: nowIso() }, { merge: true })
         })
@@ -720,7 +730,7 @@ export function createStaffAgent(deps) {
     // 3) SMS клієнту з номером ТТН (за бажанням). Невдача SMS ремонт не скасовує.
     let smsLine = ''
     if (p.notify) {
-      const rec = await sendSmsNow({ staff, phone: p.phone, text: String(p.smsTemplate || REPAIR_SMS_TEMPLATE).replace('{ttn}', ttn), requestId: id, clientKey: `tg-${action.id}-ttn` })
+      const rec = await sendSmsNow({ staff, phone: p.phone, text: String(p.smsTemplate || REPAIR_SMS_TEMPLATE).replace('{ttn}', ttn), requestId: id, clientKey: `${KEY_PREFIX}-${action.id}-ttn` })
       smsLine = rec.status === 'sent'
         ? (rec.skipped ? '\nSMS клієнту з номером ТТН уже надсилалось.' : '\nSMS клієнту з номером ТТН надіслано.')
         : rec.unknown
@@ -749,7 +759,8 @@ export function createStaffAgent(deps) {
     }
   }
 
-  return { TOOLS, handles, isAgentType, runTool, applyAgentAction, promptBlock, getClient, historyBrief, loadCenters }
+  // prepare* — для настільного телефона (deskPhone.js): та сама перевірка й текст картки, без ІІ і сесії бота.
+  return { TOOLS, handles, isAgentType, runTool, applyAgentAction, promptBlock, getClient, historyBrief, loadCenters, prepareNote, prepareSms, prepareRepair }
 }
 
 export default createStaffAgent

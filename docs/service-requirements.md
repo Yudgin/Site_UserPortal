@@ -2250,3 +2250,81 @@ SMS), запись в журнал `notifications` с `meta.source` (`voice-gate
   права «Керування темами») — после выдачи права достаточно ещё раз `/callfeed`. Подписи внутренних и внешних номеров
   (например, мобильный для переадресаций) — в `system/telegramCallFeed.labels`, не в коде (репозиторий публичный);
   подпись мобильного владельца записана при выпуске.
+
+## 42. Настольный телефон владельца Yealink SIP-T88W Pro: «мини-CRM» (2026-12-09, не выпущено)
+
+**Слово владельца 2026-12-09** (через сессию «1С телефония миграция»): «Создай подчинённую сессию и начинай писать в ней
+приложение для этого телефона. Телефон я заказал, чтобы когда приедет — сразу поставил на телефон.» Бриф —
+`runferry-briefs/telephony/t88w-deskphone-app-brief-2026-12-09.md`, итог и инструкция —
+`runferry-briefs/telephony/t88w-deskphone-app-2026-12-09.md`. Приложение — приватный репозиторий
+`Runferry/runferry-deskphone` (Kotlin, Compose, пакет `com.runferry.deskphone`); сервер — `server/deskPhone.js`,
+`server/deskPhoneSummary.js` (+ `deskPhone.test.js`).
+
+- **Как приложение узнаёт о звонке.** Публичного API звонков у Yealink нет. Телефон сам шлёт Action URL (HTTPS GET) на
+  `GET /api/deskphone/e/<DESKPHONE_TOKEN>?e=<событие>&mac=$mac&cid=$call_id&remote=$remote&…&display=$display_remote`
+  (события `incoming_call`, `outgoing_call`, `call_established`, `call_terminated`, `missed_call`, `call_remote_canceled`,
+  переводы, удержание, `registered` и др.). Сервер ведёт `deskPhones/{mac}.current` — текущий звонок (`ringing → talking →
+  ended`, исход `done | missed | rejected | transferred | busy | cancelled`) с коротким «кто это» (имя, открытая заявка,
+  этап, кораблик — те же правила открытой заявки, что у приёмника Binotel) и журнал `deskPhones/{mac}/calls/{ключ $call_id}`.
+  Порядок запросов не гарантирован: конец не откатывается, «разговор» не возвращается в «звонит»; «звонит» дольше 3 мин или
+  разговор дольше 3 ч без событий считается потерянным. Приложение слушает документ Firestore (вход владельца,
+  правило `isPriceAdmin`, только чтение).
+- **Автонастройка телефона.** `GET /api/deskphone/p/<DESKPHONE_TOKEN>/<любое>.cfg` — один и тот же файл (общий и по MAC;
+  `<mac>-*.cfg` — 404): адрес автонастройки и ежедневный повтор, `app.install_url` (APK отсюда же:
+  `/api/deskphone/p/<токен>/runferry-crm-<версия>.apk` из Cloud Storage, объект `system/deskPhone.apkObject`, по умолчанию
+  `deskphone/runferry-crm.apk`), `features.launcher_default = com.runferry.deskphone/com.runferry.deskphone.MainActivity`,
+  `pm.version = special` (по FAQ Yealink — для установки сторонних приложений; `DESKPHONE_PM_SPECIAL=0` убирает),
+  Action URI только с 127.0.0.1 без запроса, все Action URL. Версия APK в адресе — `system/deskPhone.apkVersion`
+  (новое имя файла — телефон ставит новую версию при следующей автонастройке). Запрос `<mac>.cfg` регистрирует телефон.
+- **Имя клиента для Asterisk посредника 906.** `GET /api/deskphone/caller-name?number=…` (`Authorization: Bearer
+  DESKPHONE_PBX_TOKEN`) → `text/plain` до 40 символов: «Петренко Іван · №558» (номер — если заявка открыта), пусто —
+  номер не наш. Подключение CURL → `CALLERID(name)` — на стороне сессии «SIP-посредник на киевском VPS для линии 906».
+- **Маршруты приложения** (только владелец, `verifyFirebaseStaff(['owner'])`, 120 запросов/мин): `GET phones`,
+  `POST home` (пропущенные — из `callFeed` за 3 дня без более поздней разговора с номером, иначе из журнала телефона;
+  передзвоны — задачи `botTasks` с `callback: true`, разговоры с ботом с «Далі: Передзвонити», голосовая почта с
+  `ai.callback`; напоминания; последние звонки), `POST card` (картка клієнта из `clientCard.js` + лента `clientHistory`,
+  кораблики из заявок и покупок, последний адрес НП), `POST search` (номер, ПІБ, номер заявки), `POST summary` (резюме ИИ
+  последнего разговора с номером на 906 для заявки на ремонт — ниже), `POST note`, `POST task` (`reminder` с временем |
+  `callback`), `POST task/:id/done`, `POST prepare` + `POST confirm`, `POST ttn` (статус НП), `GET meta` (центры, шаблоны
+  SMS, фразы заметок, линии перевода из подписей журнала звонков), `POST settings` (текст реквизитов).
+- **Действия с подтверждением.** Всё, что уходит клиенту или стоит денег, — `prepare` (проверка и текст: номер, SMS и число
+  сегментов, состав ремонта) → документ `deskPhoneActions/{id}` (15 мин) → «Підтвердити» → `confirm` (захват транзакцией,
+  повтор — тот же результат без второй отправки; ремонт, где ТТН точно нет, можно подтвердить ещё раз). Исполнители — те же,
+  что у агента владельца в Telegram (`staffAgent.js`: `prepareSms/prepareRepair/applyAgentAction`, лимиты
+  `staffBotCounters` общие с ботом), ссылка на страницу заявки — `requestLink.js` (Telegram / Viber / SMS, лимит 3 в сутки на
+  заявку), приглашение в чат с ИИ — `chatInvites.js` (источник `phone`). Отличия настольного телефона: заявка
+  `sr-dp-<ггммдд>-<XXXX>`, `createdVia: 'deskphone'`, SMS `meta.source: 'deskphone'`, ключи журнала `dp-…`, заметка в
+  ленте — `source {sys: 'deskphone', coll: 'deskPhones', id: <MAC>}` (новое значение `sys` для схемы `clientHistory`).
+  Шаблоны SMS (черновики, текст можно заменить в `system/deskPhone.smsTemplates`): ссылка на заявку, ТТН «до сервісу», ТТН
+  возврата, реквизиты (`system/deskPhone.requisitesText`, вводит владелец), «ми вам телефонували», приглашение в чат, свой.
+- **Резюме разговора для заявки.** `deskPhoneSummary.js`: Binotel `history-by-external-number` → последний разговор с
+  человеком на 906 (не бот, ≥ 8 с, не старше 6 ч) → запись `stats/call-record` → ElevenLabs Scribe (стерео, стороны
+  подписаны условно) → Claude (`claude-opus-5-5`, JSON: суть, скарга для заявки, модель, далее, ремонт ли). Кэш —
+  `callSummaries/{generalCallID}` (`pending | done | empty | failed`, захват транзакцией, ≤ 3 попыток, запись ждём до
+  2 ч). Приложение подставляет скаргу и модель в форму заявки, пока владелец их не правил. ≈ $0,01–0,02 на разговор.
+- **Напоминания.** `botTasks/dp-…` (`kind: reminder | task`, `callback`, `source: 'deskphone'`, видны на доске `/calls`);
+  в срок — сообщение владельцу в Telegram клиентским ботом на `OWNER_TELEGRAM_CHAT_ID` (`POST /api/deskphone/tick`,
+  `x-admin-token` = `PAYMENTS_ADMIN_TOKEN`, захват транзакцией — один раз); тот же тик закрывает застывшие «текущие» звонки.
+  Приложение само показывает наступившие напоминания уведомлением (проверка раз в 2 мин).
+- **Безопасность.** Токены сравниваются за постоянное время; без `DESKPHONE_TOKEN` маршруты телефона — 503, без
+  `DESKPHONE_PBX_TOKEN` — caller-name 503; токен телефона не открывает caller-name (справочник имён по номеру — только
+  посреднику). MAC — 12 hex, документ телефона создаёт только запрос с токеном. Тексты и номера в журнал сервера не пишем.
+  Правило Firestore `deskPhones/**` — чтение владельцу, запись только сервером.
+- **Переменные (новые, имена):** `DESKPHONE_TOKEN`, `DESKPHONE_PBX_TOKEN` — секреты (Secret Manager `deskphone-token`,
+  `deskphone-pbx-token`, `--update-secrets`); необязательные `DESKPHONE_APK_VERSION`, `DESKPHONE_APK_OBJECT`,
+  `DESKPHONE_APK_BUCKET`, `DESKPHONE_PM_SPECIAL`. IAM не меняется (custom token не используется; бакет
+  `droidmaps-runferry.firebasestorage.app` сервис уже пишет — записи звонков).
+- **Выпуск (по слову владельца, §39):** ветка `claude/deskphone-t88w` (от `deploy/backend-2026-12-02-client-card`) → ветка
+  выпуска; страж с `--new-env DESKPHONE_TOKEN,DESKPHONE_PBX_TOKEN --rules`; секреты создать случайными (≥ 32 символа) до
+  выкладки; правила Firestore (раздел `deskPhones`); задание Cloud Scheduler `deskphone-tick` каждую минуту (как
+  `call-feed-tick`); APK из `runferry-deskphone` (подписанный, `dist/`) — в бакет `deskphone/runferry-crm.apk`, в
+  `system/deskPhone` — `apkVersion: '1.0.1'`. Адрес автонастройки с токеном владельцу — лично, не в документы.
+- **Проверено** (2026-12-09): тесты сервера 1074/1074 (15 новых); приложение — на эмуляторе AOSP API 33 без сервисов Google,
+  экран 1024×600 (160 и 213 dpi), против эмуляторов Firebase (проект `demo-runferry`) и локального бэкенда с вымышленными
+  данными (`server/scripts/deskphone-emulator-seed.mjs`): вход, выбор телефона, главный экран, звонок по Action URL
+  (имя и заявка за ~1 с), панель поверх чужого экрана, карточка после ответа, заметка в ленту, SMS через «Перевірити» →
+  «Підтвердити» (в журнал разработки), напоминание и передзвон в `botTasks`, заявка до проверки шаблона посылки, ошибки
+  перевода без Yealink. **Не проверено** (нужен телефон, заявка «Испытаниям»): установка через `app.install_url`, рабочий
+  стол на T88W, настоящие Action URL через посредник (вид `$remote`, `$call_id`), панель поверх экрана звонка Yealink,
+  `tel:` и Action URI на T88W, кириллица, плотность экрана; в бою — резюме разговора 906 (нужен Binotel) и создание ремонта
+  (у центра Буча нет шаблона посылки «до сервісу» — его нужно завести до первого ремонта, как и для агента в Telegram).
