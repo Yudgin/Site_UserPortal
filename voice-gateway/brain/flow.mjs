@@ -147,7 +147,7 @@
 // (callback_cancelled).
 import { clientDialUri, isInternalKey, managerGroupOf, managerKeyOf, partyKey, resolveManagers, strictPhone } from './callbacks.mjs'
 import { validPin } from './config.mjs'
-import { requestStatusFor, stripVoiceTags, speakable, CALLBACK_PROMISE, LINK_MANAGER, LINK_ACCEPTED, nightCannotText } from './aiprompt.mjs'
+import { requestStatusFor, stripVoiceTags, speakable, CALLBACK_PROMISE, LINK_MANAGER, LINK_ACCEPTED, nightCannotText, transferGist } from './aiprompt.mjs'
 import { inHours, callbackUntilMs, dutyKeysAt, afterHoursPromiseMs, addWorkHours, promiseWords } from './hours.mjs'
 import { hidePhones, dsCardText } from './card.mjs'
 import { discussionFor, dsRequestFor, dsNeedsCalls, resolveLead, routeFor, dsJournal } from './route.mjs'
@@ -2300,6 +2300,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   }
 
   function savePending({ missed = false, note = null } = {}) {
+    if (!note) note = transferNote() // питання ШІ не записав — у передзвін тема, яку клієнт назвав перед з'єднанням
     const until = phone ? callbackUntil() : null // уночі — щонайменше до 18:00 наступного робочого дня (обіцянка «у робочий час»)
     // нічне меню: перезвін — у загальну групу (її вранці передзвонює оператор), навіть якщо зараз ціль — черговий
     const cbKey = night ? opKey : mgrKey
@@ -2407,7 +2408,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     phase = 'ai'
     const kind = AI_KINDS.includes(why) ? why : 'busy'
     // попередня сесія цього ж дзвінка (нічне меню: «1», поки ШІ підключався) лишається в журналі разом із питанням
-    aiInfo = { kind, why, state: 'wait', sessionKind: kind, note: aiInfo?.note ?? null, transfers: 0, joins: 0, sessions: aiInfo?.sessions || [], endReason: null, failed: false, error: null, transferReason: null, variant }
+    aiInfo = { kind, why, state: 'wait', sessionKind: kind, note: aiInfo?.note ?? null, transfers: 0, joins: 0, sessions: aiInfo?.sessions || [], endReason: null, failed: false, error: null, transferReason: null, transferTopic: null, variant }
     if (kind === 'after_hours' || kind === 'discussion_after_hours') reason = 'after_hours'
     if (kind === 'discussion_unavailable') reason = `ds_${route?.why || 'unavailable'}`
     mark('ai')
@@ -2490,6 +2491,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         // повторна сесія: чому не з'єднали — dial (ніхто не взяв) чи join (менеджер, що передзвонив, поклав до з'єднання:
         // «з'єднати не вдалося» й «пропущений дзвінок» були б неправдою)
         ...(kind === 'transfer_failed' ? { failedBy: aiInfo.failedBy || 'dial' } : {}),
+        // повторна сесія — нова розмова ElevenLabs: тема, яку клієнт назвав перед з'єднанням (питання не записане; уночі — ні)
+        ...(kind === 'transfer_failed' && !night && aiInfo.transferReason && !aiInfo.note?.question ? { transferReason: aiInfo.transferReason } : {}),
         onTool: aiTool,
         onSpeaking: () => {
           const rec = aiInfo?.sessions.find((x) => x.s === sess)
@@ -2541,6 +2544,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         if (aiUrgentOnly() && (args?.topic || aiInfo.note?.topic) !== 'safety') return { ok: false, reason: 'urgent_only', note: 'Уночі черговий приймає лише небезпечні ситуації. Запропонуй записати питання.' }
         if (!aiUrgentOnly() && aiExceptionsOnly() && !['complaint', 'warranty', 'safety'].includes(args?.topic || aiInfo.note?.topic)) return { ok: false, reason: 'exceptions_only', note: 'Оператор доступний лише при претензії, гарантії чи небезпеці. Запиши питання.' }
         aiInfo.transferReason = String(args?.reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || null
+        aiInfo.transferTopic = NOTE_TOPICS.includes(args?.topic) ? args.topic : null
         if (aiUrgentOnly()) {
           afterHoursUrgent = true
           const lead = urgentLead()
@@ -2573,6 +2577,14 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   }
 
   const NOTE_TOPICS = ['repair', 'purchase', 'warranty', 'delivery', 'complaint', 'safety', 'other']
+  // Тема зі слів клієнта перед з'єднанням (reason transfer_to_manager; рішення власника 2026-12-10) — коли ШІ питання не
+  // записав: у передзвін (savePending — не з'єднали, клієнт поклав під час набору) і в картку менеджеру, що приєднується.
+  // Уночі (своє меню) — ні: там reason уже йде в передзвін як невідкладне (aiDutyTool), нічні правила не змінюємо
+  function transferNote() {
+    if (night || !aiInfo?.transferReason || aiInfo.note?.question) return null
+    const question = transferGist(aiInfo.transferReason)
+    return question ? { question, topic: aiInfo.transferTopic || 'other', urgent: false } : null
+  }
   function aiSaveQuestion(args) {
     const question = stripVoiceTags(args?.question).replace(/\s+/g, ' ').trim().slice(0, AI_NOTE_MAX)
     if (!question) return { ok: false, error: 'empty_question', note: "Спершу з'ясуй суть питання." }
@@ -2950,7 +2962,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     // Резюме для менеджера (MGR-JOIN: «Суть звернення: {резюме}. ‖ З’єдную.») — лише якщо синтез устигне за JOIN_Q_WAIT_MS
     // источник: runferry-briefs segments-texts-draft 5а (fe08058)
     // (менеджер уже на лінії, клієнт чекає); резюме коротке, без телефонів
-    const q = join.withAi ? joinSummary(aiInfo?.note?.question) : ''
+    const q = join.withAi ? joinSummary(aiInfo?.note?.question || transferNote()?.question) : ''
     if (q && tts) {
       const j = join
       j.q = 'pending'
@@ -3768,6 +3780,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
             firstRetries: aiInfo.firstRetries ?? null, // повтори першого раунду (до з'єднання на запит ШІ); без з'єднання — null
             firstXferCode: aiInfo.firstXferCode ?? null,
             note: aiInfo.note ? { topic: aiInfo.note.topic, urgent: aiInfo.note.urgent, callback: aiInfo.note.callback, chars: aiInfo.note.question.length } : null,
+            // тема перед з'єднанням (reason transfer_to_manager) — без тексту: тема інструмента й довжина
+            ...(aiInfo.transferReason ? { transferReason: { topic: aiInfo.transferTopic || null, chars: aiInfo.transferReason.length } } : {}),
             ...(aiInfo.callbackRemoved ? { callbackRemoved: aiInfo.callbackRemoved } : {}), // callback:false зняв стільки перезвонів
             // costUsd — ОЦІНКА шлюзу лише за голос (VG_AI_PRICE_PER_MIN); фактичну ціну gateway.mjs читає за conversationId
             sessions: aiRes.map(({ kind, at, r }) => ({ kind, at, provider: r.provider, model: r.model, durationMs: r.durationMs, end: r.end, toolCalls: r.toolCalls, usage: r.usage, costUsd: r.costUsd, ...(r.conversationId ? { conversationId: r.conversationId } : {}), turns: r.turns.length, errors: r.errors })),
@@ -3779,6 +3793,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         ? {
             kind: aiInfo.kind,
             note: aiInfo.note,
+            ...(aiInfo.transferReason ? { transferReason: aiInfo.transferReason } : {}), // підсумок: тема, якщо питання не записане
             turns: aiRes.flatMap(({ at, r }) => r.turns.map((x) => ({ ...x, ...(x.speaker === 'ai' ? { text: stripVoiceTags(x.text) } : {}), start: Math.round((at / 1000 + x.start) * 100) / 100, end: Math.round((at / 1000 + x.end) * 100) / 100 }))).filter((x) => x.text),
             providers: [...new Set(aiRes.map(({ r }) => `${r.provider}/${r.model}`))],
             costUsd: aiRes.reduce((a, { r }) => a + (Number(r.costUsd) || 0), 0),

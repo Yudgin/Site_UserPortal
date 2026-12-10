@@ -20,6 +20,7 @@ import { firstMessageFor, buildInstructions, CALLBACK_PROMISE, TERMS_REQUIRED, H
 import { parseHours } from './hours.mjs'
 import { buildCard } from './card.mjs'
 import { makeStaffState } from './staffstate.mjs'
+import { buildAiCallEvent } from './aicalls.mjs'
 
 const MGR = 'sip:907@sip14.binotel.com;transport=udp'
 const PROMPTS = { confirm: '/p/confirm.wav', busy: '/p/busy.wav' }
@@ -2630,4 +2631,104 @@ test('VG_GREETING=brand у старому режимі (VG_NO_ANSWER_MODE=ai): �
   await answered(off)
   await off.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
   assert.equal('greeting' in off.journal[0], false)
+})
+
+// Рішення власника 2026-12-10 (дзвінок gcid 7052219172: «Потрібна допомога оператора» → оператор не взяв → клієнт поклав,
+// «Питання не записано»): тема з reason transfer_to_manager не губиться — передзвін, повторна сесія, журнал, підсумок, картки
+test('тема перед з\'єднанням: оператор не взяв → передзвін із темою з reason, повторна сесія її знає; у журналі — без тексту; у розшифровці й підсумку дошки — тема; ШІ записав питання — воно головне', async () => {
+  {
+    const h = harness({ config: FIRST })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    s.speak()
+    assert.deepEqual(await s.tool('transfer_to_manager', { reason: 'Ремонт пульта, не вмикається', topic: 'other' }), { ok: true })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.clock.flush()
+    assert.match(h.ttsTexts.at(-1), /Клієнт просить менеджера: Ремонт пульта, не вмикається$/, 'тема — у картці оператору')
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'EARLY', code: 180 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 486 })
+    const s2 = h.ai.sessions[1]
+    assert.deepEqual([s2.opts.kind, s2.opts.transferAllowed, s2.opts.transferReason], ['transfer_failed', false, 'Ремонт пульта, не вмикається'])
+    const [p] = h.callbacks.listPending('907')
+    assert.deepEqual(p.note, { question: "Просив з'єднати з оператором — ремонт пульта, не вмикається.", topic: 'other', urgent: false })
+    // клієнт поклав одразу після «З'єднати не вдалося…» — як у дзвінку 7052219172
+    await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+    const e = h.journal[0]
+    assert.equal(e.outcome, 'ai_client_hangup')
+    assert.equal(e.ai.note, null, 'питання ШІ не записував')
+    assert.deepEqual(e.ai.transferReason, { topic: 'other', chars: 'Ремонт пульта, не вмикається'.length })
+    assert.equal(JSON.stringify(e.ai).includes('пульт'), false, 'у журнал — без тексту теми')
+    assert.equal(e.aiTranscript.transferReason, 'Ремонт пульта, не вмикається')
+    const ev = buildAiCallEvent({ entry: { ...e, number: '0500000001' }, transcript: e.aiTranscript, callId: 'ai-6929148313' })
+    assert.equal(ev.summary, "Суть: Просив з'єднати з оператором — ремонт пульта, не вмикається. Домовилися: Менеджер передзвонить. Далі: Передзвонити клієнту.")
+  }
+  {
+    // повторна сесія записала питання — воно замінює тему в передзвоні й підсумку
+    const h = harness({ config: FIRST })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    await s.tool('transfer_to_manager', { reason: 'ремонт пульта' })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 486 })
+    const s2 = h.ai.sessions[1]
+    await s2.tool('save_question_for_manager', { question: 'Пульт не вмикається після заміни батарейок.', topic: 'repair', callback: true })
+    assert.equal(h.callbacks.listPending('907')[0].note.question, 'Пульт не вмикається після заміни батарейок.')
+    s2.end({ reason: 'tool', action: 'end' })
+    const e = h.journal[0]
+    const ev = buildAiCallEvent({ entry: e, transcript: e.aiTranscript, callId: 'x' })
+    assert.match(ev.summary, /^Суть: Пульт не вмикається після заміни батарейок\. /)
+  }
+  {
+    // ШІ записав питання ще до з'єднання — у передзвін воно, а не тема; у повторну сесію тема не йде
+    const h = harness({ config: FIRST })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    await s.tool('save_question_for_manager', { question: 'Де посилка?', topic: 'delivery', callback: true })
+    await s.tool('transfer_to_manager', { reason: 'доставка' })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 486 })
+    assert.equal(h.ai.sessions[1].opts.transferReason, undefined)
+    assert.deepEqual(h.callbacks.listPending('907').map((x) => x.note.question), ['Де посилка?'])
+  }
+})
+
+test('тема перед з\'єднанням: клієнт поклав під час набору оператора — пропущений перезвін теж із темою; менеджер передзвонив і приєднується — «Суть звернення» з теми', async () => {
+  {
+    const h = harness({ config: FIRST })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    await s.tool('transfer_to_manager', { reason: 'тему не назвав' })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'EARLY', code: 180 })
+    await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+    const e = h.journal[0]
+    assert.deepEqual([e.outcome, e.callback.missed], ['client_hangup', true])
+    const [p] = h.callbacks.listPending('907')
+    assert.deepEqual([p.missed, p.note.question], [true, "Просив з'єднати з оператором — тему не назвав."])
+  }
+  {
+    const cfg = { answerMode: 'ai', joinOnCallback: true, prompts: { ...JOIN_PROMPTS, intro: '/p/intro.wav' } }
+    const h = harness({ config: cfg })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    s.speak()
+    await s.tool('transfer_to_manager', { reason: 'Доставка: посилка не прийшла, номер 050 000 00 09' })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 486 })
+    h.ai.sessions[1].speak()
+    await h.ev(MGR_IN)
+    assert.equal(h.ai.sessions[1].stopped, 'joined')
+    assert.equal(h.ttsTexts.at(-1), "Суть звернення: Просив з'єднати з оператором — доставка: посилка не прийшла, номер. З’єдную.") // номер телефону прибрано (hidePhones)
+    assert.doesNotMatch(h.ttsTexts.at(-1), /050|000 00/)
+  }
 })

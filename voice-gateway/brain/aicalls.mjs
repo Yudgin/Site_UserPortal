@@ -75,7 +75,7 @@ export function buildAiCallDoc({ entry, transcript, sr = null, now = new Date() 
         createdAt: nowIso,
       },
       summary: {
-        text: summaryText({ note, transferred, callbackStored }),
+        text: summaryText({ note, transferred, callbackStored, transferReason: transcript?.transferReason || null }),
         lang: 'uk',
         model: 'voice-gateway',
         createdAt: nowIso,
@@ -102,7 +102,7 @@ export function buildAiCallDoc({ entry, transcript, sr = null, now = new Date() 
 export function buildAiCallEvent({ entry, transcript, callId, sr = null, now = new Date() }) {
   transcript = cleanAiTranscript(transcript)
   const nowIso = now.toISOString()
-  const summary = summaryText({ note: transcript?.note || null, transferred: wasTransferred(entry), callbackStored: callbackPending(entry) }).replace(/\n/g, ' ')
+  const summary = summaryText({ note: transcript?.note || null, transferred: wasTransferred(entry), callbackStored: callbackPending(entry), transferReason: transcript?.transferReason || null }).replace(/\n/g, ' ')
   return {
     callId,
     sourceCallId: entry.gcid || null,

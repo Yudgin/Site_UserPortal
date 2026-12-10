@@ -22,7 +22,7 @@ export const speakable = (s) => String(s ?? '').replace(/\s*‖\s*/g, ' ').repla
 // Службові теги голосу ElevenLabs у репліках ШІ («[slow]», «[laughs]», «[sighs softly]») — у розшифровці зайві. Лише теги
 // латиницею в квадратних дужках; звичайний текст (і дужки з цифрами чи кирилицею) не чіпаємо.
 export { stripVoiceTags } from './transcript.mjs'
-import { cleanAiNote } from './transcript.mjs'
+import { cleanAiNote, stripVoiceTags as stripTags } from './transcript.mjs'
 
 // Тексти агента {full, short} — дослівно з черновика 5а (апостроф ’ як у ньому)
 export const AI_TEXTS = {
@@ -276,6 +276,13 @@ const POLICY_STAGE = `Про заявку кажи лише те, що пове�
 const CONNECT_TAIL = `Перед викликом скажи: «${CONNECTING_TEXT}» Після transfer_to_manager end_call не викликай — з'єднає система; якщо ніхто не відповість, розмова повернеться до тебе.`
 const NO_TRANSFER = "З'єднати з людиною зараз не можна. Якщо клієнт просить людину — поясни це і запропонуй записати питання: вам передзвонять."
 const EXCEPTIONS = 'питання не стосується заявки, претензія щодо якості, гарантійне питання, небезпечна ситуація (нагрівання чи займання акумулятора, травма), ми не відповіли вчасно або клієнту складно користуватися посиланням'
+// Тема перед з'єднанням — рішення власника 2026-12-10 (дзвінок gcid 7052219172: клієнт сказав лише «Потрібна допомога
+// оператора», ШІ одразу з'єднав, оператор не взяв, клієнт поклав — тема лишилася невідомою). Фразу затвердив власник.
+// Лише вдень у гілках «з'єднай» (first / transfer_failed): у нічних правилах рядок 3 замінюється цілком (applyNight, urgentOnly).
+export const ASK_TOPIC_TEXT = 'Підкажіть коротко, з якого питання, щоб менеджер одразу знав?'
+// Перша проба (замір 2026-12-10): з «з'єднай одразу» поруч модель питання пропускала й одразу з'єднувала з reason «тему не
+// назвав» — тому запитання тут окремий обов'язковий крок, а «одразу» лишилося тільки для названої теми.
+const ASK_TOPIC = `Запитання про тему: коли клієнт просить людину (оператора, «допомогу оператора»), а з якого питання — ще не сказав, transfer_to_manager одразу НЕ викликай. Спершу дай одну коротку відповідь, дослівно: «${ASK_TOPIC_TEXT}» — і дочекайся відповіді клієнта. Так питай лише один раз за розмову. Назвав тему — сам на питання не відповідай (клієнт уже попросив людину): скажи «${CONNECTING_TEXT}» і виклич transfer_to_manager, у reason — тема його словами, коротко (наприклад, «посилка із запчастиною не прийшла»). Відмовився, не знає або знову просить просто з'єднати — з'єднай без другого запитання, не наполягай; у reason — «тему не назвав». Тема вже прозвучала раніше (будь-яка, зокрема претензія, гарантія чи небезпечна ситуація) — не питай, з'єднуй одразу, у reason — ця тема.`
 // Обіцянка передзвону: «вам передзвонять» без імені й строку (черновик 5а). callbackTo 'group' — перезвін у загальну
 // групу VG_MANAGER (ведучого немає серед менеджерів шлюзу): «я передам йому» / «він передзвонить» були б неправдою
 const callbackRule = (callbackTo) => (callbackTo === 'group'
@@ -287,19 +294,20 @@ const isDs = (kind) => kind === 'discussion_failed' || kind === 'discussion_unav
 // Правило переводу. first / transfer_failed (v2): always — одразу; ask — без відкритої заявки одразу, з відкритою — раз
 // сторінка заявки (AI-REQUEST-PAGE), з'єднуємо у винятках або на повторне прохання (рішення 20/21). discussion_unavailable з
 // exceptionsOnly (В19, ведучому не дзвонили) — з оператором лише при претензії, гарантії чи небезпеці. conduct 'B' —
-// майбутнє поле режиму платних консультацій (AI-REQUEST-PAGE-B); шлюз його поки не передає.
+// майбутнє поле режиму платних консультацій (AI-REQUEST-PAGE-B); шлюз його поки не передає. У гілках first / transfer_failed
+// перед з'єднанням — раз запитання про тему (ASK_TOPIC, рішення власника 2026-12-10); сторінку заявки воно не скасовує.
 function transferRuleV2({ kind, category, transferMode, exceptionsOnly, conduct, afterHours }) {
   if (exceptionsOnly) return `З'єднати з оператором (не з менеджером, який займається зверненням) — transfer_to_manager — лише якщо в клієнта претензія щодо якості, гарантійне питання або небезпечна ситуація (нагрівання чи займання акумулятора, травма). В інших випадках не з'єднуй — запиши питання. ${CONNECT_TAIL}`
   if (kind !== 'first' && kind !== 'transfer_failed') return `З'єднати з оператором — transfer_to_manager. Лише якщо клієнт наполягає на розмові з людиною або питання невідкладне (претензія, гарантія, небезпечна ситуація). ${CONNECT_TAIL}`
-  if (transferMode === 'always') return `Клієнт просить з'єднати з людиною — з'єднай з оператором одразу: transfer_to_manager. ${CONNECT_TAIL}`
+  if (transferMode === 'always') return `Клієнт просить з'єднати з людиною — з'єднай з оператором (transfer_to_manager), про сторінку заявки не розповідай. ${ASK_TOPIC} ${CONNECT_TAIL}`
   const pageText = speakable(AI_TEXTS[conduct === 'B' ? 'requestPageB' : 'requestPage'][sizeOf(afterHours)])
   const page = `один раз скажи: «${pageText}» Якщо після цього клієнт знову просить людину — з'єднай. З'єднуй одразу, без розповіді про сторінку, якщо ${EXCEPTIONS}`
   const rule = category === 'openRequest'
     ? `За номером є відкрита заявка. Якщо клієнт просить людину щодо цієї заявки — ${page}.`
     : category === 'knownClient' || category === 'unknown'
-      ? "Відкритої заявки за цим номером немає: клієнт просить людину — з'єднай з оператором одразу."
-      : `Якщо клієнт просить людину — спершу перевір get_request_status. Відкритої заявки немає — з'єднай одразу. Є — ${page}.`
-  return `З'єднати з оператором — transfer_to_manager. ${rule} ${CONNECT_TAIL}`
+      ? "Відкритої заявки за цим номером немає: клієнт просить людину — з'єднай з оператором, про сторінку заявки не розповідай."
+      : `Якщо клієнт просить людину — спершу перевір get_request_status. Відкритої заявки немає — з'єднай, про сторінку заявки не розповідай. Є — ${page}.`
+  return `З'єднати з оператором — transfer_to_manager. ${rule} ${ASK_TOPIC} ${CONNECT_TAIL}`
 }
 
 // Інструкції моделі (укр.). kind: busy | after_hours | transfer_failed | first | discussion_failed |
@@ -309,13 +317,14 @@ function transferRuleV2({ kind, category, transferMode, exceptionsOnly, conduct,
 // afterHours — неробочий час; callbackTo — lead (ведучий обговорення) | group (загальна група); exceptionsOnly — В19
 // (з'єднати лише у винятках); secondLineConfirmed — шлюз знає, що наш співробітник зараз дзвонить клієнтові (pending_call);
 // dsWhy — чому ведучому не дзвонили (pending_call | paused | …); greeting — VG_GREETING (disclose | brand: правило про
-// запис без «клієнт уже почув» і правило чесної відповіді «людина чи ШІ», recordingNote). Номер клієнта моделі не передаємо ніколи.
-function buildBaseInstructions({ kind = 'busy', hoursText = '', category = null, transferAllowed = false, statusDetail = 'minimal', note = null, v2 = false, transferMode = 'ask', failedBy = 'dial', afterHours = false, callbackTo = 'group', exceptionsOnly = false, secondLineConfirmed = false, dsWhy = null, conduct = null, greeting = 'disclose' } = {}) {
-  if (v2) return buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct, greeting })
+// запис без «клієнт уже почув» і правило чесної відповіді «людина чи ШІ», recordingNote); transferReason — для transfer_failed:
+// що клієнт сказав про тему перед з'єднанням (reason), коли питання не записане. Номер клієнта моделі не передаємо ніколи.
+function buildBaseInstructions({ kind = 'busy', hoursText = '', category = null, transferAllowed = false, statusDetail = 'minimal', note = null, v2 = false, transferMode = 'ask', failedBy = 'dial', afterHours = false, callbackTo = 'group', exceptionsOnly = false, secondLineConfirmed = false, dsWhy = null, conduct = null, greeting = 'disclose', transferReason = null } = {}) {
+  if (v2) return buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct, greeting, transferReason })
   const why = kind === 'after_hours'
     ? `Зараз неробочий час${hoursText ? `: ми працюємо ${hoursText}` : ''}. Співробітники не на зв'язку.`
     : kind === 'transfer_failed'
-      ? transferFailedWhy({ note, failedBy, afterHours, hoursText })
+      ? transferFailedWhy({ note, failedBy, afterHours, hoursText, transferReason })
       : "Шлюз пробував з'єднати клієнта з оператором, але ніхто не прийняв дзвінок."
   const who = {
     openRequest: 'За номером, з якого дзвонять, є відкрита заявка на ремонт.',
@@ -429,13 +438,16 @@ const recordingNote = (greeting) => (greeting === 'brand' ? `${RECORDING_NOTE_BR
 
 // Повторна сесія (transfer_failed): що сталося — не з'єднали (dial) чи менеджер приєднався й поклав (join); уночі — ще
 // й що зараз неробочий час (сесія вже не after_hours, а контекст не має губитися)
-function transferFailedWhy({ note, failedBy, afterHours, hoursText }) {
+function transferFailedWhy({ note, failedBy, afterHours, hoursText, transferReason = null }) {
   const what = failedBy === 'join'
     ? "Менеджер передзвонив і приєднався до розмови, але поклав слухавку до з'єднання (або зв'язок обірвався)."
     : "Ти вже говорив із цим клієнтом і намагався з'єднати його з оператором, але ніхто не прийняв дзвінок."
   const night = afterHours ? ` Зараз неробочий час${hoursText ? `: ми працюємо ${hoursText}` : ''}.` : ''
   const noted = note?.question ? ` Уже записане питання: «${note.question}». Повторно не записуй, лише доповни, якщо клієнт скаже щось нове.` : ''
-  return `${what} Про це клієнт щойно почув у першій фразі.${night}${noted}`
+  // попередня розмова — інша сесія ElevenLabs: без цього рядка модель не знає, що клієнт уже казав про тему
+  const reason = !note?.question ? stripTags(String(transferReason ?? '')).replace(/\s+/g, ' ').trim() : ''
+  const topic = reason ? ` Що клієнт сказав про тему перед з'єднанням: «${reason}». Тему знову не розпитуй; запиши питання (save_question_for_manager) з цією темою й тим, що клієнт додасть.` : ''
+  return `${what} Про це клієнт щойно почув у першій фразі.${night}${noted}${topic}`
 }
 
 function dsWhyText({ kind, hoursText, dsWhy }) {
@@ -445,7 +457,7 @@ function dsWhyText({ kind, hoursText, dsWhy }) {
   return `${DS_WHO} З'єднати з цим менеджером зараз не вийде — йому не дзвонили${extra}. Не кажи, що менеджер «не може відповісти» чи «зайнятий»: цього ми не знаємо. Передзвін уже поставлено. Запиши, що передати (save_question_for_manager).`
 }
 
-function buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct, greeting }) {
+function buildInstructionsV2({ kind, hoursText, category, transferAllowed, statusDetail, note, transferMode, failedBy, afterHours, callbackTo, exceptionsOnly, secondLineConfirmed, dsWhy, conduct, greeting, transferReason }) {
   const why = isDs(kind)
     ? dsWhyText({ kind, hoursText, dsWhy })
     : kind === 'after_hours'
@@ -453,7 +465,7 @@ function buildInstructionsV2({ kind, hoursText, category, transferAllowed, statu
       : kind === 'first'
         ? "Ти першим відповідаєш на дзвінки на лінію Runferry в робочий час. Оператору ще не дзвонили: допоможи сам, а якщо клієнт просить людину — з'єднай з оператором за правилами нижче."
         : kind === 'transfer_failed'
-          ? transferFailedWhy({ note, failedBy, afterHours, hoursText })
+          ? transferFailedWhy({ note, failedBy, afterHours, hoursText, transferReason })
           : "Шлюз пробував з'єднати клієнта з оператором, але ніхто не прийняв дзвінок."
   const who = {
     openRequest: 'За номером, з якого дзвонять, є відкрита заявка на ремонт.',
@@ -535,9 +547,19 @@ export function requestStatusFor(lookup, { lookupState = 'ok', detail = 'minimal
   return out
 }
 
+// Тема зі слів клієнта перед з'єднанням (reason transfer_to_manager) — коли питання ШІ не записав: у підсумок дзвінка,
+// передзвін і картку менеджеру, що приєднується (рішення власника 2026-12-10: тема не губиться при невдалому з'єднанні)
+export function transferGist(reason) {
+  let r = stripTags(String(reason ?? '')).replace(/\s+/g, ' ').trim().replace(/[\s.,;:!?…—–-]+$/, '')
+  if (!r) return null
+  if (/^\p{Lu}\p{Ll}/u.test(r)) r = r[0].toLowerCase() + r.slice(1) // «Ремонт пульта» → «ремонт пульта»; абревіатури як є
+  return `Просив з'єднати з оператором — ${r}.`
+}
+
 // Підсумок для документа дзвінка і передзвону: «Суть: / Домовилися: / Далі:» — як резюме конвеєра дзвінків.
-export function summaryText({ note = null, transferred = false, callbackStored = false } = {}) {
-  const gist = note?.question ? cleanAiNote(note).question : 'Питання не записано.'
+// transferReason — тема перед з'єднанням, коли питання не записане (transferGist)
+export function summaryText({ note = null, transferred = false, callbackStored = false, transferReason = null } = {}) {
+  const gist = note?.question ? cleanAiNote(note).question : transferGist(transferReason) || 'Питання не записано.'
   const agreed = transferred
     ? "З'єднано з менеджером."
     : callbackStored && note?.callback !== false
