@@ -42,6 +42,7 @@ if (e.ai) {
     console.log(`  сессия: ${s.provider ?? ''} ${s.model ?? ''}, реплик ${s.turns ?? '—'}, ${s.durationMs != null ? `${(s.durationMs / 1000).toFixed(1)} с` : ''}, конец ${s.end?.reason ?? s.endReason ?? '—'}${s.costUsd != null ? `, ≈$${Number(s.costUsd).toFixed(3)}` : ''}${s.cost != null ? `, кредитов ${s.cost}` : ''}`)
   }
   if (a.note) console.log(`  вопрос записан: тема ${a.note.topic ?? '—'}, срочно ${a.note.urgent ?? '—'}, перезвон ${a.note.callback ?? '—'}`)
+  if (a.transferReason) console.log(`  тема перед соединением (reason): тема инструмента ${a.transferReason.topic ?? '—'}, ${a.transferReason.chars} симв.`)
   if (a.transcriptFile) {
     try {
       const tr = JSON.parse(fs.readFileSync(a.transcriptFile, 'utf8'))

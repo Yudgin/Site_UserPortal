@@ -10,6 +10,8 @@
 // waitMs — клієнт мовчить стільки мс після кінця відповіді (шукає напис), потім говорить. { "silentMs": 16000 } замість
 // turns — клієнт мовчить усю розмову (коли й що ШІ перепитує — у розшифровці, time_in_call_secs). Тестового агента — окремим VG_DATA_DIR і
 // VG_AI_EL_NAME через ai-setup-elevenlabs.mjs, щоб не займати місця робочого агента (у нього межа одночасних розмов).
+// Параметри інструментів (reason / topic у transfer_to_manager) — у toolArgs і details.toolParams. Як у шлюзі, після
+// transfer_to_manager чи end_call розмова скінчена: решту реплік клієнта не кажемо (res.closedBy).
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -62,7 +64,7 @@ async function main() {
   // або раніше — через bargeInMs після першого звуку відповіді (клієнт перебиває)
   function converse(items, silentMs = 0) {
     return new Promise(async (resolve) => {
-      const res = { heard: [], agent: [], tools: [], turns: [], conv: null, ttfa: null, err: null }
+      const res = { heard: [], agent: [], tools: [], toolArgs: [], turns: [], conv: null, ttfa: null, err: null }
       let ws
       try {
         const su = await (await fetch(`${api}/v1/convai/conversation/get-signed-url?agent_id=${encodeURIComponent(saved.agentId)}`, { headers: H })).json()
@@ -73,7 +75,7 @@ async function main() {
       }
       const silence = Buffer.alloc(CHUNK)
       let phase = 'greeting'; let lastAudio = 0; let speakEnd = 0; let spanFirst = 0; let spanBytes = 0
-      let turn = -1; let answered = false; let toolWait = 0; let waitFrom = 0
+      let turn = -1; let answered = false; let toolWait = 0; let waitFrom = 0; let finalTool = null
       const cur = () => res.turns[turn]
       const send = (b) => ws.readyState === 1 && ws.send(JSON.stringify({ user_audio_chunk: b.toString('base64') }))
       const bg = setInterval(() => { if (phase !== 'speaking') send(silence) }, 100)
@@ -100,6 +102,8 @@ async function main() {
         else if (m.type === 'client_tool_call') {
           const c = m.client_tool_call || {}
           res.tools.push(c.tool_name)
+          res.toolArgs.push({ name: c.tool_name, params: c.parameters || {} })
+          if (c.tool_name === 'transfer_to_manager' || c.tool_name === 'end_call') finalTool = res.closedBy = c.tool_name
           if (cur()) cur().tools.push(c.tool_name)
           if (c.expects_response === false) return
           toolWait = Date.now() // після результату інструмента модель ще говоритиме — не закривати розмову раніше
@@ -124,7 +128,8 @@ async function main() {
         if (next?.waitMs && (replyOver || (phase === 'greeting' && played(now))) && !waitFrom) waitFrom = now
         const waited = !next?.waitMs || (waitFrom && now - waitFrom >= next.waitMs)
         if (silentMs) { if (now - t0 > silentMs) done() }
-        else if (((phase === 'greeting' && played(now)) || ((replyOver || bargeIn) && turn + 1 < items.length)) && (waited || bargeIn)) {
+        else if (finalTool && replyOver) done() // шлюз закрив би сесію: з'єднує або кладе трубку
+        else if (!finalTool && ((phase === 'greeting' && played(now)) || ((replyOver || bargeIn) && turn + 1 < items.length)) && (waited || bargeIn)) {
           waitFrom = 0
           turn += 1; answered = false
           res.turns.push({ heard: [], agent: [], tools: [], ttfa: null })
@@ -151,7 +156,9 @@ async function main() {
         // інструменти «після фрази» (transfer, end_call) ElevenLabs викликає, коли фразу дограно, — інколи вже після нашого
         // закриття; у розшифровці вони є завжди
         const toolCalls = (d.transcript || []).flatMap((t) => (t.tool_calls || []).map((c) => c.tool_name))
-        return { said, toolCalls, status: d.status, cost: d.metadata?.cost ?? null, charging: d.metadata?.charging ? { call: d.metadata.charging.call_charge, llm: d.metadata.charging.llm_charge } : null, ttfSilence: ttf, rag }
+        const params = (j) => { try { return JSON.parse(j) } catch { return j ?? null } }
+        const toolParams = (d.transcript || []).flatMap((t) => (t.tool_calls || []).map((c) => ({ name: c.tool_name, params: params(c.params_as_json) })))
+        return { said, toolCalls, toolParams, status: d.status, cost: d.metadata?.cost ?? null, charging: d.metadata?.charging ? { call: d.metadata.charging.call_charge, llm: d.metadata.charging.llm_charge } : null, ttfSilence: ttf, rag }
       }
       await sleep(5000)
     }
@@ -171,7 +178,7 @@ async function main() {
       const id = repeat > 1 ? `${q.id}#${k + 1}` : q.id
       const r = await converse(items, q.silentMs || 0)
       results.push({ label, id, question: texts.join(' → '), expect: q.expect || null, ...r })
-      process.stdout.write(`${JSON.stringify({ label, id, ttfa: r.ttfa, heard: r.heard.join(' | '), tools: r.tools, agent: r.agent.join(' ').slice(0, 300), err: r.err })}\n`)
+      process.stdout.write(`${JSON.stringify({ label, id, ttfa: r.ttfa, heard: r.heard.join(' | '), tools: r.tools, toolArgs: r.toolArgs.filter((x) => x.name === 'transfer_to_manager'), closedBy: r.closedBy || null, agent: r.agent.join(' ').slice(0, 300), err: r.err })}\n`)
       await sleep(2000)
     }
   }

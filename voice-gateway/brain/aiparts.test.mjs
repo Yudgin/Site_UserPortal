@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseHours, inHours, hoursText } from './hours.mjs'
-import { KB_CHARGING_RULES, CALL_STYLE_RULES, buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor, BRAND_TEXTS, HONEST_AI_RULE, RECORDING_NOTE_BRAND, TRANSFER_FAILED_JOIN, CALLBACK_SAVE_FAILED } from './aiprompt.mjs'
+import { KB_CHARGING_RULES, CALL_STYLE_RULES, buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor, BRAND_TEXTS, HONEST_AI_RULE, RECORDING_NOTE_BRAND, TRANSFER_FAILED_JOIN, CALLBACK_SAVE_FAILED, ASK_TOPIC_TEXT, transferGist } from './aiprompt.mjs'
 import { loadConfig, parseBreaker, CLIENT_TRIAL_TEXTS, JOIN_PROMPT_TEXTS } from './config.mjs'
 import { ringbackWav, ensureRingback } from './storage.mjs'
 import { readWavInfo, isTelephonyWav } from './tts.mjs'
@@ -256,12 +256,12 @@ test('«ШІ одразу»: правила переводу (рішення 20/
   assert.match(open, /«запитання» — коли про щось питають/)
   assert.match(open, /безкоштовну розмову з майстром/)
   const none = buildInstructions({ kind: 'first', category: 'unknown', transferAllowed: true, v2: true })
-  assert.match(none, /Відкритої заявки за цим номером немає: клієнт просить людину — з'єднай з оператором одразу/)
+  assert.match(none, /Відкритої заявки за цим номером немає: клієнт просить людину — з'єднай з оператором, про сторінку заявки не розповідай/)
   assert.doesNotMatch(none, /один раз скажи/)
   const nodata = buildInstructions({ kind: 'first', category: null, transferAllowed: true, v2: true })
   assert.match(nodata, /спершу перевір get_request_status/)
   const always = buildInstructions({ kind: 'first', category: 'openRequest', transferAllowed: true, v2: true, transferMode: 'always' })
-  assert.match(always, /з'єднай з оператором одразу: transfer_to_manager/)
+  assert.match(always, /з'єднай з оператором \(transfer_to_manager\), про сторінку заявки не розповідай/)
   assert.doesNotMatch(always, /один раз скажи/)
   const night = buildInstructions({ kind: 'after_hours', category: 'openRequest', transferAllowed: false, v2: true })
   assert.match(night, /З'єднати з людиною зараз не можна/)
@@ -645,4 +645,74 @@ test('правила розмови з живого дзвінка 02.12: у к�
   // з базою зарядки обидва блоки, правила розмови — першими
   const k = buildInstructions({ kind: 'first', v2: true, transferAllowed: true, greeting: 'brand', kb: ['charging'] })
   assert.ok(k.indexOf(CALL_STYLE_RULES) < k.indexOf(KB_CHARGING_RULES))
+})
+
+// Рішення власника 2026-12-10 (дзвінок gcid 7052219172): клієнт просить оператора, не назвавши тему, — раз коротко спитати
+// тему перед з'єднанням; тема з reason не губиться при невдалому з'єднанні (підсумок, передзвін, картка)
+test('тема перед з\'єднанням: удень у гілках «з\'єднай» — раз дослівне запитання власника; сторінка заявки лишається першою; уночі, у винятках і обговоренні — ні', () => {
+  assert.equal(ASK_TOPIC_TEXT, 'Підкажіть коротко, з якого питання, щоб менеджер одразу знав?')
+  const base = { kind: 'first', v2: true, transferAllowed: true, greeting: 'brand' }
+  const count = (t) => t.split(ASK_TOPIC_TEXT).length - 1
+  const day = {
+    unknown: buildInstructions({ ...base, category: 'unknown' }),
+    knownClient: buildInstructions({ ...base, category: 'knownClient' }),
+    openRequest: buildInstructions({ ...base, category: 'openRequest' }),
+    nodata: buildInstructions({ ...base, category: null }),
+    always: buildInstructions({ ...base, category: 'openRequest', transferMode: 'always' }),
+    transferFailed: buildInstructions({ ...base, kind: 'transfer_failed', category: 'unknown' }),
+  }
+  for (const [k, t] of Object.entries(day)) {
+    assert.equal(count(t), 1, k)
+    const line = t.split('\n').find((x) => x.startsWith('3. '))
+    assert.ok(line.includes(ASK_TOPIC_TEXT), `${k}: у рядку правила з'єднання`)
+    assert.match(line, /а з якого питання — ще не сказав, transfer_to_manager одразу НЕ викликай/, k)
+    assert.match(line, /Так питай лише один раз за розмову/, k)
+    assert.match(line, /Назвав тему — сам на питання не відповідай \(клієнт уже попросив людину\): скажи «Залишайтеся на лінії — з’єдную з оператором\.» і виклич transfer_to_manager, у reason — тема його словами/, k)
+    assert.match(line, /знову просить просто з'єднати — з'єднай без другого запитання, не наполягай; у reason — «тему не назвав»/, k)
+    assert.match(line, /Тема вже прозвучала раніше \(будь-яка, зокрема претензія, гарантія чи небезпечна ситуація\) — не питай, з'єднуй одразу/, k)
+    assert.doesNotMatch(line, /з'єднай з оператором одразу/, k)
+    assert.ok(line.indexOf(ASK_TOPIC_TEXT) < line.indexOf("Після transfer_to_manager end_call не викликай"), k)
+  }
+  // відкрита заявка: спершу (як і було) сторінка заявки, запитання про тему — лише перед самим з'єднанням
+  assert.ok(day.openRequest.indexOf(REQUEST_PAGE_TEXT) < day.openRequest.indexOf(ASK_TOPIC_TEXT))
+  assert.match(day.openRequest, /Якщо після цього клієнт знову просить людину — з'єднай/)
+  // ні: неробочий час, з'єднати не можна, винятки (В19), обговорення, нічна гілка зі своїм меню, нічний черговий, старий режим
+  const no = {
+    afterHours: buildInstructions({ ...base, kind: 'after_hours', transferAllowed: false, afterHours: true }),
+    notAllowed: buildInstructions({ ...base, category: 'unknown', transferAllowed: false }),
+    exceptionsOnly: buildInstructions({ ...base, kind: 'discussion_unavailable', exceptionsOnly: true }),
+    discussionFailed: buildInstructions({ ...base, kind: 'discussion_failed' }),
+    nightMenu: buildInstructions({ ...base, kind: 'after_hours', afterHours: true, night: { opened: true, dutyOffer: 'offer', dutyState: 'unavailable' } }),
+    nightDutyFailed: buildInstructions({ ...base, kind: 'transfer_failed', afterHours: true, night: { opened: true, dutyOffer: 'offer', dutyState: 'unavailable' } }),
+    urgentOnly: buildInstructions({ ...base, category: 'unknown', afterHours: true, urgentOnly: true }),
+    legacy: buildInstructions({ kind: 'busy', transferAllowed: true }),
+  }
+  for (const [k, t] of Object.entries(no)) assert.equal(count(t), 0, k)
+})
+
+test('тема перед з\'єднанням не губиться: підсумок «Просив з\'єднати з оператором — …», питання ШІ головніше; повторна сесія знає тему; картка дошки', () => {
+  assert.equal(transferGist('Ремонт пульта, не вмикається.'), "Просив з'єднати з оператором — ремонт пульта, не вмикається.")
+  assert.equal(transferGist('USB-кабель [slow] не заряджає'), "Просив з'єднати з оператором — USB-кабель не заряджає.")
+  assert.equal(transferGist('тему не назвав'), "Просив з'єднати з оператором — тему не назвав.")
+  assert.equal(transferGist('  '), null)
+  assert.equal(transferGist(null), null)
+  assert.equal(summaryText({ note: null, callbackStored: true, transferReason: 'ремонт пульта' }), "Суть: Просив з'єднати з оператором — ремонт пульта.\nДомовилися: Менеджер передзвонить.\nДалі: Передзвонити клієнту.")
+  assert.equal(summaryText({ note: null, transferred: true, transferReason: 'доставка' }), "Суть: Просив з'єднати з оператором — доставка.\nДомовилися: З'єднано з менеджером.\nДалі: немає")
+  assert.equal(summaryText({ note: { question: 'Пульт не вмикається після падіння у воду.', callback: true }, callbackStored: true, transferReason: 'ремонт пульта' }).split('\n')[0], 'Суть: Пульт не вмикається після падіння у воду.')
+  assert.equal(summaryText({ note: null, transferReason: '' }).split('\n')[0], 'Суть: Питання не записано.')
+  // повторна сесія (нова розмова ElevenLabs): що клієнт сказав про тему; питання вже записане — не дублюємо
+  const tf = buildInstructions({ kind: 'transfer_failed', v2: true, transferAllowed: false, greeting: 'brand', transferReason: 'ремонт пульта [slow]' })
+  assert.match(tf, /Що клієнт сказав про тему перед з'єднанням: «ремонт пульта»\. Тему знову не розпитуй/)
+  const tfNoted = buildInstructions({ kind: 'transfer_failed', v2: true, greeting: 'brand', note: { question: 'Де посилка?' }, transferReason: 'доставка' })
+  assert.doesNotMatch(tfNoted, /Що клієнт сказав про тему/)
+  assert.doesNotMatch(buildInstructions({ kind: 'transfer_failed', v2: true, greeting: 'brand' }), /Що клієнт сказав про тему/)
+  // перша фраза повторної сесії — як затвердив власник (тема її не змінює)
+  assert.equal(firstMessageFor({ kind: 'transfer_failed', v2: true, intro: true, greeting: 'brand', note: null }), `${speakable(AI_TEXTS.transferFailedNone.short)} ${CALLBACK_PROMISE}`)
+  // картка дошки callEvents і документ дзвінка — з темою з розшифровки (transferReason)
+  const entry = { ...ENTRY, outcome: 'ai_answered', callback: { stored: true }, ai: { kind: 'first', transfers: 1, sessions: [{ durationMs: 20000, toolCalls: [{ name: 'transfer_to_manager', at: 9000, ok: true }] }] } }
+  const tr = { turns: [], note: null, transferReason: 'Ремонт пульта, не вмикається' }
+  const ev = buildAiCallEvent({ entry, transcript: tr, callId: 'ai-1' })
+  assert.equal(ev.summary, "Суть: Просив з'єднати з оператором — ремонт пульта, не вмикається. Домовилися: Менеджер передзвонить. Далі: Передзвонити клієнту.")
+  const { doc } = buildAiCallDoc({ entry, transcript: tr })
+  assert.match(doc.summary.text, /^Суть: Просив з'єднати з оператором — ремонт пульта, не вмикається\.\n/)
 })
