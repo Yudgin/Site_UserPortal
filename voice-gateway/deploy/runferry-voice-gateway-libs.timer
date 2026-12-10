@@ -1,0 +1,10 @@
+# Ставит voice-gateway/deploy/maintenance.sh. Через полчаса после ночных обновлений пакетов (apt-daily-upgrade-night.conf).
+[Unit]
+Description=Runferry voice gateway: nightly restart after library updates (03:30 Kyiv)
+
+[Timer]
+OnCalendar=*-*-* 03:30 Europe/Kyiv
+Persistent=false
+
+[Install]
+WantedBy=timers.target
