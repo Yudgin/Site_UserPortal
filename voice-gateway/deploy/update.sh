@@ -2,7 +2,8 @@
 # Обновить голосовой шлюз на VPS до ветки / тега / коммита из GitHub (от root):
 #   ssh root@<vps> /opt/runferry-voice-gateway/app/voice-gateway/deploy/update.sh origin/<ветка>
 # Шаги: git fetch → checkout (detached) → npm ci в server/ (только если сменился package-lock.json) → сборка движка
-# (make сам решает, менялся ли engine.cpp) → юнит systemd (если менялся) → перезапуск службы → ждём регистрацию линии.
+# (make сам решает, менялся ли engine.cpp) → юнит systemd (если менялся) → автообновления (maintenance.sh) →
+# перезапуск службы → ждём регистрацию линии.
 # Перезапуск обрывает идущие разговоры: если сейчас идёт звонок (заняты RTP-порты шлюза), скрипт не перезапускает —
 # повторить позже или с --force. Откат — тот же скрипт с прежним коммитом (его печатает строка «код: … → …»).
 #   --no-restart  только подготовить код (перезапуск потом: systemctl restart runferry-voice-gateway)
@@ -56,6 +57,17 @@ if [ -f "voice-gateway/deploy/$UNIT.service" ] && ! cmp -s "voice-gateway/deploy
   install -m 0644 "voice-gateway/deploy/$UNIT.service" "/etc/systemd/system/$UNIT.service"
   systemctl daemon-reload
   echo "юнит $UNIT обновлён"
+fi
+
+# Автообновления и ночной перезапуск без звонков (в ветке без maintenance.sh остаётся установленное); ошибка там
+# выкладку не останавливает
+if [ -f voice-gateway/deploy/maintenance.sh ]; then
+  if ! out=$(bash voice-gateway/deploy/maintenance.sh 2>&1); then
+    printf '%s\n' "$out" >&2
+    echo "maintenance.sh завершился с ошибкой — выкладку продолжаю" >&2
+  else
+    printf '%s\n' "$out" | grep '^обновлён' || true
+  fi
 fi
 
 if [ "$TESTS" = 1 ]; then

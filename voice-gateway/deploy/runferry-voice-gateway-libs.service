@@ -1,0 +1,10 @@
+# Ставит voice-gateway/deploy/maintenance.sh; запускает runferry-voice-gateway-libs.timer (03:30 по Киеву).
+# Перезапуск шлюза после обновления библиотек — только без звонков (restart-if-stale.sh, условия в его шапке).
+[Unit]
+Description=Runferry voice gateway: restart after library updates when no call is active
+After=runferry-voice-gateway.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/runferry-voice-gateway-restart-if-stale
+TimeoutStartSec=3h

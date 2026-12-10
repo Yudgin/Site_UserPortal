@@ -239,7 +239,8 @@ voice-gateway/
     storage.mjs  права 0700/0600, дневные логи с ротацией, путь голосового сообщения, сигнал перед записью, гудки 425 Гц,
                  удаление старых логов/карточек/журнала/сообщений
     config.mjs   настройки по умолчанию + переменные VG_*
-  deploy/        служба на VPS: юнит systemd, шаблон окружения, install.sh, update.sh, firewall.sh («Запуск на VPS»)
+  deploy/        служба на VPS: юнит systemd, шаблон окружения, install.sh, update.sh, firewall.sh, maintenance.sh
+                 (автообновления ночью, перезапуск после обновления библиотек без звонков) — «Запуск на VPS»
   data/          старое место данных (до 2026-10-17); теперь по умолчанию они вне репозитория, см. «Данные шлюза»
   cache/         синтезированные карточки, фразы prompt-*.wav и сигнал beep-1000hz-400ms.wav (в git не попадает)
 ```
@@ -877,6 +878,25 @@ RTP-портах (идёт звонок) скрипт не перезапуск�
 только мозг — он кладёт звонки, снимает регистрацию и гасит движок; через 20 с остатки — SIGKILL. Служба включена
 (`systemctl enable`) и стартует после загрузки, когда поднята сеть.
 
+**Автообновления** (`deploy/maintenance.sh`; ставят `install.sh` и `update.sh`, можно запустить отдельно). 2026-12-10 в
+08:47 по Киеву `unattended-upgrades` обновил libc, и `needrestart` сразу перезапустил шлюз: идущий разговор оборвался бы.
+Теперь так:
+
+- пакеты обновляются ночью, в 02:30–03:00 по Киеву (дополнение к `apt-daily-upgrade.timer`), а не в 08:00–09:00;
+- `needrestart` шлюз не перезапускает (`/etc/needrestart/conf.d/runferry-voice-gateway.conf`);
+- `runferry-voice-gateway-libs.timer` в 03:30 по Киеву запускает `runferry-voice-gateway-restart-if-stale`
+  (`deploy/restart-if-stale.sh`). Он перезапускает шлюз, только если сразу:
+  - процессы шлюза держат заменённые библиотеки из `/usr` или `/lib`;
+  - служба запущена: остановленную он не запускает;
+  - нет звонка: ждёт до 2 часов, иначе пробует следующей ночью;
+  - на диске нет незапущенного: код после `update.sh --no-restart` или отказа «идёт звонок», движок, `voice-gateway.env`,
+    `ai-elevenlabs.json`. Иначе только предупреждение в журнал, код 1: такие изменения включает человек через
+    `update.sh`.
+
+Каждый перезапуск записывается в `DEPLOYS`. Проверка без перезапуска: `runferry-voice-gateway-restart-if-stale --dry-run`.
+Журнал: `journalctl -u runferry-voice-gateway-libs`. Перезагрузки сервера по обновлению ядра нет
+(`Automatic-Reboot` выключен).
+
 **Сеть.** `VG_SIP_PORT=5070`, RTP `30000–30101` (`VG_RTP_PORT=30000`, `VG_RTP_PORT_RANGE=100`); порт 5060 и
 10000–20000 оставлены будущей АТС. `deploy/firewall.sh` открывает их в ufw только для сетей Binotel `45.91.130.0/24`,
 `194.88.218.0/24`, `194.88.219.0/24`, `185.100.66.0/24` (комментарий `runferry: voice gateway`); остальные правила
@@ -900,7 +920,7 @@ scp voice-gateway/deploy/install.sh root@<vps>:/root/ && ssh root@<vps> bash /ro
 `install.sh` ставит пакеты сборки, swap-файл 2 ГБ (`vm.swappiness=10`; если swap ещё нет), Node 24 (архив nodejs.org со сверкой SHA-256), собирает pjproject 2.17 из исходников
 (архив GitHub со сверкой SHA-256 — тем же, что у Homebrew; без видео, звуковых карт и TLS, 5–15 мин на 1 vCPU), создаёт
 пользователя `voicegw` и каталоги, клонирует код, вызывает `update.sh --no-restart`, ставит и включает юнит (не
-запускает), правила ufw. Затем вручную: ключ сервисного аккаунта → `gcp-sa.json`, `ai-elevenlabs.json` с Mac →
+запускает), правила ufw, автообновления (`maintenance.sh`). Затем вручную: ключ сервисного аккаунта → `gcp-sa.json`, `ai-elevenlabs.json` с Mac →
 `/var/lib/runferry-voice-gateway/data/`, записи `mila/*.wav` → `/opt/runferry-voice-gateway/prompts/mila/`, тестовые
 номера в `voice-gateway.env`, остановить шлюз на Mac, `systemctl start runferry-voice-gateway`.
 

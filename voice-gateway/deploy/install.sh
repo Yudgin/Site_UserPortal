@@ -6,7 +6,8 @@
 # Что делает: пакеты сборки; swap 2 ГБ (если swap нет); Node 24 (архив nodejs.org, сверка SHA-256) в /opt/node; pjproject 2.17 из исходников
 # (сверка SHA-256, без видео/звуковых карт/TLS) в /opt/pjproject-2.17; системный пользователь voicegw; код — частичный
 # клон публичного репозитория в /opt/runferry-voice-gateway/app (только voice-gateway/ и server/); затем update.sh
-# (npm ci в server/, сборка движка), служба systemd (включена, НЕ запущена), правила ufw (firewall.sh).
+# (npm ci в server/, сборка движка), служба systemd (включена, НЕ запущена), правила ufw (firewall.sh), автообновления
+# ночью и перезапуск шлюза после обновления библиотек только без звонков (maintenance.sh).
 # Чего НЕ делает: ключ сервисного аккаунта, ai-elevenlabs.json, записи фраз, файл окружения с настоящими номерами —
 # это шаги владельца/сессии, см. «Запуск на VPS» в voice-gateway/README.md.
 set -euo pipefail
@@ -122,6 +123,9 @@ echo "включена (запуск при загрузке), сейчас: $(s
 
 say "файрвол"
 bash "$APP/voice-gateway/deploy/firewall.sh"
+
+say "автообновления ночью; шлюз после обновления библиотек — перезапуск без звонков"
+bash "$APP/voice-gateway/deploy/maintenance.sh"
 
 say "дальше вручную"
 cat <<EOF
