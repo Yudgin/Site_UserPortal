@@ -11,7 +11,8 @@
 //      картку клієнта: POST /api/deskphone/card.
 // Автонастройка: GET /api/deskphone/p/<DESKPHONE_TOKEN>/<будь-яка назва>.cfg — однаковий вміст (y0000000000xx.cfg,
 // <mac>.cfg), APK — /api/deskphone/p/<токен>/runferry-crm-<версія>.apk з Cloud Storage (DESKPHONE_APK_OBJECT).
-// Ім'я клієнта для Asterisk посередника лінії 906: GET /api/deskphone/caller-name?number=… (Bearer DESKPHONE_PBX_TOKEN).
+// Ім'я клієнта для Asterisk посередника лінії 906: GET /api/deskphone/caller-name, номер — заголовок X-Caller-Number
+// (або ?number=…), Bearer DESKPHONE_PBX_TOKEN.
 // Застосунок (лише власник — Firebase ID-токен, verifyFirebaseStaff(['owner'])): phones, home, card, search, summary,
 // note, task, task/:id/done, prepare + confirm (SMS, ремонт, посилання на заявку, запрошення в чат — лише після
 // «Підтвердити», як у агента в Telegram), ttn, meta, settings.
@@ -102,6 +103,14 @@ export const SWITCHES = {
 export const QUICK_ACTIONS = ['remind_1h', 'callback_later', 'sms_requisites', 'repair_from_call']
 // Лінії компанії (усі три — на бота 901 з 02.12); перелік можна змінити в system/deskPhone.companyNumbers.
 export const DEFAULT_COMPANY_NUMBERS = ['+380679278039', '+380443338049', '+380679468531']
+// Що посередник 906 не пускає (повідомлення його сесії 2026-12-10): номери компанії — з усіх телефонів (шлюз 901 прийняв
+// би дзвінок з 906 за передзвін менеджера); 901 і 906 — зі столів, тимчасово до рішення власника (питання 8 записки).
+// Застосунок такий набір зупиняє одразу, з цим поясненням. Змінити без нової збірки — system/deskPhone.dialBlocks:
+// [{ numbers: [...] | 'company', text }], 'company' — лінії компанії (companyNumbers + лінії журналу дзвінків).
+export const DEFAULT_DIAL_BLOCKS = [
+  { numbers: 'company', text: 'Номери компанії з лінії 906 не набираються ні зі стола, ні з iPhone: бот 901 прийняв би дзвінок за ваш передзвін і з\'єднав би з іншим клієнтом.' },
+  { numbers: ['901', '906'], text: 'Зі стола 901 і 906 зараз не набираються (посередник 906, до вашого рішення). Бота 901 можна набрати з iPhone.' },
+]
 const ALL_EVENTS = [...Object.keys(CALL_EVENTS), ...DEVICE_EVENTS]
 
 const nowIso = () => new Date().toISOString()
@@ -976,6 +985,15 @@ export function registerDeskPhone(app, deps = {}) {
       notePhrases: Array.isArray(settings.notePhrases) && settings.notePhrases.length ? settings.notePhrases.map((x) => oneLine(x, 120)).filter(Boolean) : NOTE_PHRASES,
       transferTargets: transfer,
       companyNumbers: [...company, ...botLines],
+      dialBlocks: (Array.isArray(settings.dialBlocks) ? settings.dialBlocks : DEFAULT_DIAL_BLOCKS)
+        .map((b) => ({
+          numbers: [...new Set((b?.numbers === 'company' ? company : asList(b?.numbers)).map((x) => strv(x).trim()).filter(Boolean))],
+          text: oneLine(b?.text, 300).trim() || 'Цей номер зі стола не набирається.',
+        }))
+        .filter((b) => b.numbers.length),
+      // Перевід (REFER) посередник 906 відхиляє на всіх телефонах (603, 2026-12-10) — застосунок кнопку переводу ховає.
+      // Коли посередник увімкне перевід для стола — system/deskPhone.transferEnabled = true.
+      transferEnabled: settings.transferEnabled === true,
       apkVersion: apkVersionOf(settings) || null,
       defaultCenterId: strv(settings.defaultCenterId) || null,
       defaultParcelSize: ['small', 'big'].includes(settings.defaultParcelSize) ? settings.defaultParcelSize : null,
@@ -1318,7 +1336,9 @@ export function registerDeskPhone(app, deps = {}) {
       if (!PBX_TOKEN) return res.status(503).type('text/plain').send('')
       const m = strv(req.get('authorization')).match(/^Bearer\s+(\S+)$/i)
       if (!m || !safeEqual(m[1], PBX_TOKEN)) return res.status(403).type('text/plain').send('')
-      const rn = remoteNumber(req.query.number)
+      // Номер — із заголовка X-Caller-Number: тоді в адресі його немає, і журнали (Asterisk при помилці CURL, запити
+      // Cloud Run) номера клієнта не бачать. ?number= — для сумісності.
+      const rn = remoteNumber(strv(req.get('x-caller-number')).trim() || req.query.number)
       try {
         // Перевід від бота (номер = внутрішня лінія) — клієнт, який зараз іде на стіл (Binotel online-calls).
         const e164 = rn.phone || normPhone(rn.raw) || (rn.internal ? (await resolveTransfer(rn.internal, { retries: 0 }))?.phone || '' : '')

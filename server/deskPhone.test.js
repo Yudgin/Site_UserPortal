@@ -283,6 +283,11 @@ test('caller-name для Asterisk: лише з токеном посередни
     assert.equal(await r.text(), 'Петренко Іван · №558')
     assert.equal(await (await get('+380671234567')).text(), '')
     assert.equal(await (await get('901')).text(), '')
+    // Номер у заголовку (адреса без номера); заголовок важливіший за ?number=.
+    const byHeader = (n, q = '') => fetch(`${base}/api/deskphone/caller-name${q}`, { headers: { authorization: `Bearer ${PBX}`, 'x-caller-number': n } }).then((x) => x.text())
+    assert.equal(await byHeader('0661112233'), 'Петренко Іван · №558')
+    assert.equal(await byHeader('0661112233', '?number=0671234567'), 'Петренко Іван · №558')
+    assert.equal(await byHeader('0671234567'), '')
   } finally { close() }
 })
 
@@ -472,6 +477,14 @@ test('доступ: маршрути застосунку — лише влас�
     assert.deepEqual(r.data.centers, [{ id: 'c1', name: 'Буча' }])
     assert.ok(r.data.companyNumbers.includes('+380679278039') && r.data.companyNumbers.includes('901'), 'номери компанії й бота — для попередження перед набором')
     assert.equal(r.data.transferTargets.some((t) => t.number === '901'), false, 'бота серед швидких цілей переводу немає')
+    assert.ok(r.data.dialBlocks[0].numbers.includes('+380679278039'), 'номери компанії зі стола не набираються')
+    assert.deepEqual(r.data.dialBlocks[1].numbers, ['901', '906'])
+    assert.match(r.data.dialBlocks[1].text, /iPhone/)
+    assert.equal(r.data.transferEnabled, false, 'перевід на посереднику вимкнено')
+    Object.assign(db._get('system/deskPhone'), { dialBlocks: [{ numbers: ['0501112233', ''], text: ' Не можна\n ' }, { numbers: [] }], transferEnabled: true })
+    r = await fetch(`${base}/api/deskphone/meta`).then((x) => x.json())
+    assert.deepEqual(r.data.dialBlocks, [{ numbers: ['0501112233'], text: 'Не можна' }], 'власний перелік; порожні — геть')
+    assert.equal(r.data.transferEnabled, true)
     assert.equal((await post('settings', { requisitesText: 'Счёт' })).status, 400, 'лише українською')
     assert.equal((await post('settings', { requisitesText: 'ФОП Іваненко, IBAN UA00' })).status, 200)
   } finally { close() }
