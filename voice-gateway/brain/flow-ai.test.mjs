@@ -2652,17 +2652,17 @@ test('тема перед з\'єднанням: оператор не взяв �
     const s2 = h.ai.sessions[1]
     assert.deepEqual([s2.opts.kind, s2.opts.transferAllowed, s2.opts.transferReason], ['transfer_failed', false, 'Ремонт пульта, не вмикається'])
     const [p] = h.callbacks.listPending('907')
-    assert.deepEqual(p.note, { question: "Просив з'єднати з оператором — ремонт пульта, не вмикається.", topic: 'other', urgent: false })
+    assert.deepEqual(p.note, { question: "Просив з'єднати з оператором — Ремонт пульта, не вмикається.", topic: 'other', urgent: false })
     // клієнт поклав одразу після «З'єднати не вдалося…» — як у дзвінку 7052219172
     await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
     const e = h.journal[0]
     assert.equal(e.outcome, 'ai_client_hangup')
     assert.equal(e.ai.note, null, 'питання ШІ не записував')
-    assert.deepEqual(e.ai.transferReason, { topic: 'other', chars: 'Ремонт пульта, не вмикається'.length })
+    assert.deepEqual(e.ai.transferReason, { topic: 'other', chars: 'Ремонт пульта, не вмикається'.length, named: true })
     assert.equal(JSON.stringify(e.ai).includes('пульт'), false, 'у журнал — без тексту теми')
     assert.equal(e.aiTranscript.transferReason, 'Ремонт пульта, не вмикається')
     const ev = buildAiCallEvent({ entry: { ...e, number: '0500000001' }, transcript: e.aiTranscript, callId: 'ai-6929148313' })
-    assert.equal(ev.summary, "Суть: Просив з'єднати з оператором — ремонт пульта, не вмикається. Домовилися: Менеджер передзвонить. Далі: Передзвонити клієнту.")
+    assert.equal(ev.summary, "Суть: Просив з'єднати з оператором — Ремонт пульта, не вмикається. Домовилися: Менеджер передзвонить. Далі: Передзвонити клієнту.")
   }
   {
     // повторна сесія записала питання — воно замінює тему в передзвоні й підсумку
@@ -2704,7 +2704,7 @@ test('тема перед з\'єднанням: клієнт поклав під
     await answered(h)
     await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
     const s = h.ai.sessions[0]
-    await s.tool('transfer_to_manager', { reason: 'тему не назвав' })
+    await s.tool('transfer_to_manager', { reason: 'Нова пошта: посилка не прийшла' })
     s.end({ reason: 'tool', action: 'transfer' })
     await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
     await h.ev({ ev: 'state', call: 2, state: 'EARLY', code: 180 })
@@ -2712,7 +2712,26 @@ test('тема перед з\'єднанням: клієнт поклав під
     const e = h.journal[0]
     assert.deepEqual([e.outcome, e.callback.missed], ['client_hangup', true])
     const [p] = h.callbacks.listPending('907')
-    assert.deepEqual([p.missed, p.note.question], [true, "Просив з'єднати з оператором — тему не назвав."])
+    assert.deepEqual([p.missed, p.note.question], [true, "Просив з'єднати з оператором — Нова пошта: посилка не прийшла."])
+  }
+  {
+    // службовий reason («тему не назвав») — не тема: передзвін без питання, як до e6daeae; підсумок — без тавтології
+    const h = harness({ config: FIRST })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    s.speak()
+    await s.tool('transfer_to_manager', { reason: 'тему не назвав' })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 486 })
+    assert.equal(h.ai.sessions[1].opts.transferReason, undefined, 'у повторну сесію службовий reason не йде')
+    assert.equal(h.callbacks.listPending('907')[0].note, undefined)
+    await h.ev({ ev: 'state', call: 1, state: 'DISCONNECTED', code: 200 })
+    const e = h.journal[0]
+    assert.deepEqual(e.ai.transferReason, { topic: null, chars: 'тему не назвав'.length, named: false })
+    const ev = buildAiCallEvent({ entry: e, transcript: e.aiTranscript, callId: 'x' })
+    assert.match(ev.summary, /^Суть: Просив з'єднати з оператором, тему не назвав\. /)
   }
   {
     const cfg = { answerMode: 'ai', joinOnCallback: true, prompts: { ...JOIN_PROMPTS, intro: '/p/intro.wav' } }
@@ -2728,7 +2747,61 @@ test('тема перед з\'єднанням: клієнт поклав під
     h.ai.sessions[1].speak()
     await h.ev(MGR_IN)
     assert.equal(h.ai.sessions[1].stopped, 'joined')
-    assert.equal(h.ttsTexts.at(-1), "Суть звернення: Просив з'єднати з оператором — доставка: посилка не прийшла, номер. З’єдную.") // номер телефону прибрано (hidePhones)
+    assert.equal(h.ttsTexts.at(-1), "Суть звернення: Просив з'єднати з оператором — Доставка: посилка не прийшла, номер. З’єдную.") // номер телефону прибрано (hidePhones)
     assert.doesNotMatch(h.ttsTexts.at(-1), /050|000 00/)
+  }
+})
+
+// Незалежна перевірка e6daeae: повторний виклик не затирає названу тему; передзвін зі старту сесії отримує тему; тема не
+// стирає питання попереднього дзвінка в callbacks.json
+test('тема перед з\'єднанням: перша змістовна тема лишається (повторний transfer_to_manager без теми її не затирає); службова — поступається змістовній', async () => {
+  for (const [first, second, want] of [
+    ['Ремонт пульта', "клієнт чекає з'єднання", 'Ремонт пульта'],
+    ['Ремонт пульта', undefined, 'Ремонт пульта'],
+    ['Ремонт пульта', 'Доставка', 'Ремонт пульта'],
+    ['тему не назвав', 'Доставка', 'Доставка'],
+  ]) {
+    const h = harness({ config: FIRST })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    await s.tool('transfer_to_manager', { reason: first, topic: 'other' })
+    await s.tool('transfer_to_manager', second === undefined ? {} : { reason: second })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 486 })
+    assert.equal(h.ai.sessions[1].opts.transferReason, want, `${first} → ${second}`)
+    assert.equal(h.callbacks.listPending('907')[0].note.question, `Просив з'єднати з оператором — ${want}.`)
+  }
+})
+
+test('тема перед з\'єднанням: передзвін, поставлений на старті сесії ШІ (менеджер не взяв), отримує тему; питання попереднього дзвінка лишається «(раніше: …)»', async () => {
+  {
+    const h = harness()
+    h.callbacks.addPending({ managerKey: '907', clientNumber: '+380500000001', note: { question: 'Де посилка?', topic: 'delivery', urgent: false }, ts: h.clock.now() - 600000 })
+    const s = await toAi(h)
+    assert.equal(s.opts.kind, 'busy')
+    assert.equal(h.callbacks.listPending('907')[0].note.question, 'Де посилка?', 'питання попереднього дзвінка лишилося в новому записі')
+    await s.tool('transfer_to_manager', { reason: 'ремонт пульта' })
+    assert.equal(h.callbacks.listPending('907')[0].note.question, "Просив з'єднати з оператором — ремонт пульта. (раніше: Де посилка?)")
+    await s.tool('transfer_to_manager', { reason: 'ремонт пульта' })
+    assert.equal(h.callbacks.listPending('907')[0].note.question, "Просив з'єднати з оператором — ремонт пульта. (раніше: Де посилка?)", 'повтор не дублює')
+  }
+  {
+    // «ШІ одразу»: перезвону на старті немає; невдале з'єднання ставить його з темою — і питання минулого дзвінка лишається
+    const h = harness({ config: FIRST })
+    h.callbacks.addPending({ managerKey: '907', clientNumber: '+380500000001', note: { question: 'Де посилка?', topic: 'delivery', urgent: true }, ts: h.clock.now() - 600000 })
+    await answered(h)
+    await h.ev({ ev: 'play_done', call: 1, tag: 'intro' })
+    const s = h.ai.sessions[0]
+    await s.tool('transfer_to_manager', { reason: 'ремонт пульта' })
+    s.end({ reason: 'tool', action: 'transfer' })
+    await h.ev({ ev: 'dialing', ref: 'mgr-1-1', call: 2 })
+    await h.ev({ ev: 'state', call: 2, state: 'DISCONNECTED', code: 486 })
+    const [p] = h.callbacks.listPending('907')
+    assert.deepEqual(p.note, { question: "Просив з'єднати з оператором — ремонт пульта. (раніше: Де посилка?)", topic: 'other', urgent: true })
+    // ШІ записав питання — воно головне (без «раніше»: як і до e6daeae, справжнє питання замінює)
+    await h.ai.sessions[1].tool('save_question_for_manager', { question: 'Пульт не вмикається.', topic: 'repair', callback: true })
+    assert.equal(h.callbacks.listPending('907')[0].note.question, 'Пульт не вмикається.')
   }
 })
