@@ -2319,7 +2319,8 @@ SMS), запись в журнал `notifications` с `meta.source` (`voice-gate
   `DESKPHONE_APK_BUCKET`, `DESKPHONE_PM_SPECIAL`. IAM не меняется (custom token не используется; бакет
   `droidmaps-runferry.firebasestorage.app` сервис уже пишет — записи звонков).
 - **Выпуск (по слову владельца, §39):** ветка `claude/deskphone-t88w` (от `deploy/backend-2026-12-02-client-card`) → ветка
-  выпуска; страж с `--new-env DESKPHONE_TOKEN,DESKPHONE_PBX_TOKEN --rules`; секреты создать случайными (≥ 32 символа) до
+  выпуска, не старее `bd59a01` (иначе приложение 1.0.6 без `meta.dialBlocks`/`transferEnabled` вернётся к переспросу и
+  покажет «Перевести», а посредник отклонит и набор, и перевод); страж с `--new-env DESKPHONE_TOKEN,DESKPHONE_PBX_TOKEN --rules`; секреты создать случайными (≥ 32 символа) до
   выкладки; правила Firestore (раздел `deskPhones`); задание Cloud Scheduler `deskphone-tick` каждую минуту (как
   `call-feed-tick`); APK из `runferry-deskphone` (подписанный, `dist/`) — в бакет `deskphone/runferry-crm.apk`, в
   `system/deskPhone` — `apkVersion` выкладываемого APK (на 2026-12-10 — `'1.0.6'`). Адрес автонастройки с токеном владельцу — лично, не в документы.
