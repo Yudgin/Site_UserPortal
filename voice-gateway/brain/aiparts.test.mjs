@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseHours, inHours, hoursText } from './hours.mjs'
-import { KB_CHARGING_RULES, CALL_STYLE_RULES, buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor, BRAND_TEXTS, HONEST_AI_RULE, RECORDING_NOTE_BRAND, TRANSFER_FAILED_JOIN, CALLBACK_SAVE_FAILED, ASK_TOPIC_TEXT, transferGist } from './aiprompt.mjs'
+import { KB_CHARGING_RULES, CALL_STYLE_RULES, buildInstructions, AI_TEXTS, TOOL_DEFS, requestStatusFor, summaryText, firstMessageFor, REQUEST_PAGE_TEXT, SECOND_LINE_TEXT, speakable, CALLBACK_PROMISE, TERMS_REQUIRED, URGENT_CONNECTING, stripVoiceTags, toolsFor, BRAND_TEXTS, HONEST_AI_RULE, RECORDING_NOTE_BRAND, TRANSFER_FAILED_JOIN, CALLBACK_SAVE_FAILED, ASK_TOPIC_TEXT, transferGist, transferTopic, CONNECTING_TEXT } from './aiprompt.mjs'
 import { loadConfig, parseBreaker, CLIENT_TRIAL_TEXTS, JOIN_PROMPT_TEXTS } from './config.mjs'
 import { ringbackWav, ensureRingback } from './storage.mjs'
 import { readWavInfo, isTelephonyWav } from './tts.mjs'
@@ -649,33 +649,43 @@ test('правила розмови з живого дзвінка 02.12: у к�
 
 // Рішення власника 2026-12-10 (дзвінок gcid 7052219172): клієнт просить оператора, не назвавши тему, — раз коротко спитати
 // тему перед з'єднанням; тема з reason не губиться при невдалому з'єднанні (підсумок, передзвін, картка)
-test('тема перед з\'єднанням: удень у гілках «з\'єднай» — раз дослівне запитання власника; сторінка заявки лишається першою; уночі, у винятках і обговоренні — ні', () => {
+test('тема перед з\'єднанням: удень без відкритої заявки — раз дослівне запитання власника; за відкритої заявки й поки пошук не встиг — рядок 91d7731 без запитання; уночі, у винятках і обговоренні — ні', () => {
   assert.equal(ASK_TOPIC_TEXT, 'Підкажіть коротко, з якого питання, щоб менеджер одразу знав?')
   const base = { kind: 'first', v2: true, transferAllowed: true, greeting: 'brand' }
   const count = (t) => t.split(ASK_TOPIC_TEXT).length - 1
   const day = {
     unknown: buildInstructions({ ...base, category: 'unknown' }),
     knownClient: buildInstructions({ ...base, category: 'knownClient' }),
-    openRequest: buildInstructions({ ...base, category: 'openRequest' }),
-    nodata: buildInstructions({ ...base, category: null }),
     always: buildInstructions({ ...base, category: 'openRequest', transferMode: 'always' }),
     transferFailed: buildInstructions({ ...base, kind: 'transfer_failed', category: 'unknown' }),
   }
+  const lineOf = (t) => t.split('\n').find((x) => x.startsWith('3. '))
   for (const [k, t] of Object.entries(day)) {
     assert.equal(count(t), 1, k)
-    const line = t.split('\n').find((x) => x.startsWith('3. '))
+    const line = lineOf(t)
     assert.ok(line.includes(ASK_TOPIC_TEXT), `${k}: у рядку правила з'єднання`)
-    assert.match(line, /а з якого питання — ще не сказав, transfer_to_manager одразу НЕ викликай/, k)
+    assert.match(line, /transfer_to_manager одразу НЕ викликай/, k)
     assert.match(line, /Так питай лише один раз за розмову/, k)
-    assert.match(line, /Назвав тему — сам на питання не відповідай \(клієнт уже попросив людину\): скажи «Залишайтеся на лінії — з’єдную з оператором\.» і виклич transfer_to_manager, у reason — тема його словами/, k)
-    assert.match(line, /знову просить просто з'єднати — з'єднай без другого запитання, не наполягай; у reason — «тему не назвав»/, k)
-    assert.match(line, /Тема вже прозвучала раніше \(будь-яка, зокрема претензія, гарантія чи небезпечна ситуація\) — не питай, з'єднуй одразу/, k)
     assert.doesNotMatch(line, /з'єднай з оператором одразу/, k)
     assert.ok(line.indexOf(ASK_TOPIC_TEXT) < line.indexOf("Після transfer_to_manager end_call не викликай"), k)
   }
-  // відкрита заявка: спершу (як і було) сторінка заявки, запитання про тему — лише перед самим з'єднанням
-  assert.ok(day.openRequest.indexOf(REQUEST_PAGE_TEXT) < day.openRequest.indexOf(ASK_TOPIC_TEXT))
-  assert.match(day.openRequest, /Якщо після цього клієнт знову просить людину — з'єднай/)
+  // без заявки і always — редакція e6daeae дослівно (на замірі 9 з 9; без «скажи «Залишайтеся…» і виклич» модель казала фразу
+  // з'єднання до запитання або записувала питання замість з'єднання): тема прозвучала — з'єднуй одразу
+  for (const k of ['unknown', 'knownClient', 'always', 'transferFailed']) {
+    const line = lineOf(day[k])
+    assert.match(line, /Запитання про тему: коли клієнт просить людину \(оператора, «допомогу оператора»\), а з якого питання — ще не сказав, transfer_to_manager одразу НЕ викликай\. Спершу дай одну коротку відповідь, дослівно/, k)
+    assert.match(line, /Назвав тему — сам на питання не відповідай \(клієнт уже попросив людину\): скажи «Залишайтеся на лінії — з’єдную з оператором\.» і виклич transfer_to_manager, у reason — тема його словами/, k)
+    assert.match(line, /Відмовився, не знає або знову просить просто з'єднати — з'єднай без другого запитання, не наполягай; у reason — «тему не назвав»/, k)
+    assert.match(line, /Тема вже прозвучала раніше \(будь-яка, зокрема претензія, гарантія чи небезпечна ситуація\) — не питай, з'єднуй одразу, у reason — ця тема/, k)
+    assert.doesNotMatch(line, /за відкритої заявки|знайшов відкриту заявку/, k)
+  }
+  // відкрита заявка й пошук, що не встиг: правило 91d7731 без запитання про тему (окреме правило по випадках на замірі не
+  // стабілізувалося: модель питала тему й після питання клієнта про свою заявку)
+  const openLine = lineOf(buildInstructions({ ...base, category: 'openRequest' }))
+  assert.equal(openLine, `3. З'єднати з оператором — transfer_to_manager. За номером є відкрита заявка. Якщо клієнт просить людину щодо цієї заявки — один раз скажи: «${REQUEST_PAGE_TEXT}» Якщо після цього клієнт знову просить людину — з'єднай. З'єднуй одразу, без розповіді про сторінку, якщо питання не стосується заявки, претензія щодо якості, гарантійне питання, небезпечна ситуація (нагрівання чи займання акумулятора, травма), ми не відповіли вчасно або клієнту складно користуватися посиланням. Перед викликом скажи: «${CONNECTING_TEXT}» Після transfer_to_manager end_call не викликай — з'єднає система; якщо ніхто не відповість, розмова повернеться до тебе.`)
+  const maybeLine = lineOf(buildInstructions({ ...base, category: null }))
+  assert.equal(maybeLine, `3. З'єднати з оператором — transfer_to_manager. Якщо клієнт просить людину — спершу перевір get_request_status. Відкритої заявки немає — з'єднай одразу. Є — один раз скажи: «${REQUEST_PAGE_TEXT}» Якщо після цього клієнт знову просить людину — з'єднай. З'єднуй одразу, без розповіді про сторінку, якщо питання не стосується заявки, претензія щодо якості, гарантійне питання, небезпечна ситуація (нагрівання чи займання акумулятора, травма), ми не відповіли вчасно або клієнту складно користуватися посиланням. Перед викликом скажи: «${CONNECTING_TEXT}» Після transfer_to_manager end_call не викликай — з'єднає система; якщо ніхто не відповість, розмова повернеться до тебе.`)
+  assert.equal(count(lineOf(buildInstructions({ ...base, kind: 'transfer_failed', category: 'openRequest' }))), 0)
   // ні: неробочий час, з'єднати не можна, винятки (В19), обговорення, нічна гілка зі своїм меню, нічний черговий, старий режим
   const no = {
     afterHours: buildInstructions({ ...base, kind: 'after_hours', transferAllowed: false, afterHours: true }),
@@ -691,9 +701,18 @@ test('тема перед з\'єднанням: удень у гілках «з\
 })
 
 test('тема перед з\'єднанням не губиться: підсумок «Просив з\'єднати з оператором — …», питання ШІ головніше; повторна сесія знає тему; картка дошки', () => {
-  assert.equal(transferGist('Ремонт пульта, не вмикається.'), "Просив з'єднати з оператором — ремонт пульта, не вмикається.")
+  // регістр не чіпаємо (міста, імена, «Нова пошта»); службова голова прохання відкидається
+  assert.equal(transferGist('Ремонт пульта, не вмикається.'), "Просив з'єднати з оператором — Ремонт пульта, не вмикається.")
+  assert.equal(transferGist('Нова пошта: посилка не прийшла у Львів'), "Просив з'єднати з оператором — Нова пошта: посилка не прийшла у Львів.")
   assert.equal(transferGist('USB-кабель [slow] не заряджає'), "Просив з'єднати з оператором — USB-кабель не заряджає.")
-  assert.equal(transferGist('тему не назвав'), "Просив з'єднати з оператором — тему не назвав.")
+  assert.equal(transferGist("Клієнт попросив з'єднати з оператором, не вмикається пульт від кораблика"), "Просив з'єднати з оператором — не вмикається пульт від кораблика.")
+  // службовий reason — не тема: підсумок без тавтології, теми немає
+  for (const r of ['тему не назвав', "Клієнт попросив з'єднати з оператором", "Клієнт попросив з’єднати з оператором", 'Клієнт попросив допомогу оператора', 'хоче людину', 'наполягає', "клієнт чекає з'єднання", 'не знає', 'відмовився назвати тему']) {
+    assert.equal(transferTopic(r), null, r)
+    assert.equal(transferGist(r), "Просив з'єднати з оператором, тему не назвав.", r)
+  }
+  assert.equal(transferTopic('гарантія'), 'гарантія')
+  assert.equal(transferTopic('щодо доставки'), 'щодо доставки')
   assert.equal(transferGist('  '), null)
   assert.equal(transferGist(null), null)
   assert.equal(summaryText({ note: null, callbackStored: true, transferReason: 'ремонт пульта' }), "Суть: Просив з'єднати з оператором — ремонт пульта.\nДомовилися: Менеджер передзвонить.\nДалі: Передзвонити клієнту.")
@@ -703,6 +722,8 @@ test('тема перед з\'єднанням не губиться: підсу
   // повторна сесія (нова розмова ElevenLabs): що клієнт сказав про тему; питання вже записане — не дублюємо
   const tf = buildInstructions({ kind: 'transfer_failed', v2: true, transferAllowed: false, greeting: 'brand', transferReason: 'ремонт пульта [slow]' })
   assert.match(tf, /Що клієнт сказав про тему перед з'єднанням: «ремонт пульта»\. Тему знову не розпитуй/)
+  // службовий reason — у повторну сесію не йде (тему там питають заново: «Що передати менеджеру?»)
+  assert.doesNotMatch(buildInstructions({ kind: 'transfer_failed', v2: true, greeting: 'brand', transferReason: "Клієнт попросив з'єднати з оператором" }), /Що клієнт сказав про тему/)
   const tfNoted = buildInstructions({ kind: 'transfer_failed', v2: true, greeting: 'brand', note: { question: 'Де посилка?' }, transferReason: 'доставка' })
   assert.doesNotMatch(tfNoted, /Що клієнт сказав про тему/)
   assert.doesNotMatch(buildInstructions({ kind: 'transfer_failed', v2: true, greeting: 'brand' }), /Що клієнт сказав про тему/)
@@ -712,7 +733,14 @@ test('тема перед з\'єднанням не губиться: підсу
   const entry = { ...ENTRY, outcome: 'ai_answered', callback: { stored: true }, ai: { kind: 'first', transfers: 1, sessions: [{ durationMs: 20000, toolCalls: [{ name: 'transfer_to_manager', at: 9000, ok: true }] }] } }
   const tr = { turns: [], note: null, transferReason: 'Ремонт пульта, не вмикається' }
   const ev = buildAiCallEvent({ entry, transcript: tr, callId: 'ai-1' })
-  assert.equal(ev.summary, "Суть: Просив з'єднати з оператором — ремонт пульта, не вмикається. Домовилися: Менеджер передзвонить. Далі: Передзвонити клієнту.")
+  assert.equal(ev.summary, "Суть: Просив з'єднати з оператором — Ремонт пульта, не вмикається. Домовилися: Менеджер передзвонить. Далі: Передзвонити клієнту.")
   const { doc } = buildAiCallDoc({ entry, transcript: tr })
-  assert.match(doc.summary.text, /^Суть: Просив з'єднати з оператором — ремонт пульта, не вмикається\.\n/)
+  assert.match(doc.summary.text, /^Суть: Просив з'єднати з оператором — Ремонт пульта, не вмикається\.\n/)
+  assert.equal(buildAiCallEvent({ entry, transcript: { turns: [], note: null, transferReason: "Клієнт попросив з'єднати з оператором" }, callId: 'ai-2' }).summary.split(' Домовилися')[0], "Суть: Просив з'єднати з оператором, тему не назвав.")
+})
+
+test('база зарядки й правило співпраці — без змін (пункт 7 незалежної перевірки знято: правки бази дали з\'єднання без запитання)', () => {
+  assert.doesNotMatch(KB_CHARGING_RULES + CALL_STYLE_RULES, /сам попросив людину|сам просив людину/)
+  assert.match(KB_CHARGING_RULES, /не з’єднуй з оператором і не забороняй користуватися акумулятором без причини/)
+  assert.match(CALL_STYLE_RULES, /Умов, цін і знижок не обіцяй\.$/m)
 })

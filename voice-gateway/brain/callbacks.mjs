@@ -208,13 +208,25 @@ export function makeCallbackStore({ dataDir = null, callbackTtlHours = 24, lastC
     return (Number(a.lastTriedAt) || 0) - (Number(b.lastTriedAt) || 0) || byNewest(a, b)
   }
 
+  // Тема перед з'єднанням (mergePrev) не стирає питання, записане раніше (попередній дзвінок того самого клієнта):
+  // «<тема> (раніше: <питання>)»; уже записане вміщує нове — лишаємо записане
+  const mergeEarlier = (note, earlier) => {
+    const q = String(note?.question || '')
+    const p = String(earlier?.question || '')
+    if (!p) return note
+    if (!q || p.includes(q)) return earlier
+    if (q.includes(p)) return note
+    return { ...note, question: `${q} (раніше: ${p})`.slice(0, 800), urgent: !!note.urgent || !!earlier.urgent }
+  }
+
   const store = {
     // Новий відкладений передзвін. Той самий клієнт у того самого менеджера — лише один запис, найсвіжіший (і лічильник
     // невдалих спроб — з нуля: клієнт подзвонив знову). until — не прострочувати раніше (обіцянка «у робочий час»); у
     // заміненого запису until пізніший — лишаємо його (обіцянку вже дано).
     // Повторний дзвінок не стирає вже записане (рецензія 2026-12-02): питання, «не дочекався» і найраніша обіцянка
     // (promisedBy — строк, який клієнтові назвали) переходять у новий запис.
-    addPending({ managerKey, clientNumber, gcid = null, serviceRequestId = null, card = null, missed = false, note = null, until = null, afterHoursUrgent = false, ownerUid = null, promisedBy = null, ts = now() }) {
+    // mergePrev — note лише тема перед з'єднанням: питання попереднього запису не стирає, а дописується «(раніше: …)»
+    addPending({ managerKey, clientNumber, gcid = null, serviceRequestId = null, card = null, missed = false, note = null, mergePrev = false, until = null, afterHoursUrgent = false, ownerUid = null, promisedBy = null, ts = now() }) {
       const number = strictPhone(clientNumber)
       if (!managerKey || !number) throw new Error('callback: need managerKey and E.164 clientNumber')
       const live = livePending()
@@ -222,7 +234,7 @@ export function makeCallbackStore({ dataDir = null, callbackTtlHours = 24, lastC
       const keep = Math.max(Number(until) || 0, Number(prev?.until) || 0)
       const uid = ownerId(ownerUid) || ownerId(prev?.ownerUid)
       const promised = [Number(promisedBy), Number(prev?.promisedBy)].filter((x) => Number.isFinite(x) && x > 0)
-      const keepNote = note || prev?.note || null
+      const keepNote = (note && mergePrev ? mergeEarlier(note, prev?.note) : note) || prev?.note || null
       const entry = { id: `${Number(ts).toString(36)}-${crypto.randomBytes(3).toString('hex')}`, managerKey, clientNumber: number, gcid: gcid ?? null, serviceRequestId: serviceRequestId ?? prev?.serviceRequestId ?? null, card: card ?? prev?.card ?? null, ts: Number(ts), ...(missed || prev?.missed ? { missed: true } : {}), ...(keepNote ? { note: keepNote } : {}), ...(keep > Number(ts) ? { until: keep } : {}), ...(afterHoursUrgent || prev?.afterHoursUrgent ? { afterHoursUrgent: true } : {}), ...(uid ? { ownerUid: uid } : {}), ...(promised.length ? { promisedBy: Math.min(...promised) } : {}) }
       live.pending = live.pending.filter((x) => !(x.managerKey === managerKey && x.clientNumber === number))
       live.pending.push(entry)
@@ -230,14 +242,14 @@ export function makeCallbackStore({ dataDir = null, callbackTtlHours = 24, lastC
       return entry
     },
     // Дописати те, що стало відомо пізніше (пошук клієнта закінчився вже після рішення «лінія зайнята»)
-    updatePending(id, { gcid, serviceRequestId, card, note, afterHoursUrgent, ownerUid } = {}) {
+    updatePending(id, { gcid, serviceRequestId, card, note, mergePrev = false, afterHoursUrgent, ownerUid } = {}) {
       const live = livePending()
       const e = live.pending.find((x) => x.id === id)
       if (!e) return false
       if (gcid !== undefined) e.gcid = gcid
       if (serviceRequestId !== undefined) e.serviceRequestId = serviceRequestId
       if (card !== undefined) e.card = card
-      if (note !== undefined) e.note = note
+      if (note !== undefined) e.note = note && mergePrev ? mergeEarlier(note, e.note) : note
       if (afterHoursUrgent === true) e.afterHoursUrgent = true
       if (ownerUid !== undefined) {
         const uid = ownerId(ownerUid)

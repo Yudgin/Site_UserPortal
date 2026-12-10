@@ -147,7 +147,7 @@
 // (callback_cancelled).
 import { clientDialUri, isInternalKey, managerGroupOf, managerKeyOf, partyKey, resolveManagers, strictPhone } from './callbacks.mjs'
 import { validPin } from './config.mjs'
-import { requestStatusFor, stripVoiceTags, speakable, CALLBACK_PROMISE, LINK_MANAGER, LINK_ACCEPTED, nightCannotText, transferGist } from './aiprompt.mjs'
+import { requestStatusFor, stripVoiceTags, speakable, CALLBACK_PROMISE, LINK_MANAGER, LINK_ACCEPTED, nightCannotText, transferGist, transferTopic } from './aiprompt.mjs'
 import { inHours, callbackUntilMs, dutyKeysAt, afterHoursPromiseMs, addWorkHours, promiseWords } from './hours.mjs'
 import { hidePhones, dsCardText } from './card.mjs'
 import { discussionFor, dsRequestFor, dsNeedsCalls, resolveLead, routeFor, dsJournal } from './route.mjs'
@@ -2300,7 +2300,10 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   }
 
   function savePending({ missed = false, note = null } = {}) {
-    if (!note) note = transferNote() // питання ШІ не записав — у передзвін тема, яку клієнт назвав перед з'єднанням
+    // питання ШІ не записав — у передзвін тема, яку клієнт назвав перед з'єднанням; питання попереднього дзвінка вона не
+    // стирає (mergePrev: «<тема> (раніше: <питання>)», callbacks.mjs)
+    const topicOnly = !note && !!transferNote()
+    if (topicOnly) note = transferNote()
     const until = phone ? callbackUntil() : null // уночі — щонайменше до 18:00 наступного робочого дня (обіцянка «у робочий час»)
     // нічне меню: перезвін — у загальну групу (її вранці передзвонює оператор), навіть якщо зараз ціль — черговий
     const cbKey = night ? opKey : mgrKey
@@ -2309,7 +2312,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
     if (!callbacks) { pendingCb.why = 'no_store'; return }
     try {
       const promised = config.afterHoursMenu ? promiseMs() : null
-      const e = callbacks.addPending({ managerKey: cbKey, clientNumber: phone, gcid, serviceRequestId, card: cardText, missed, note: note && night ? withPrevNote(note) : note, until: Math.max(Number(until) || 0, Number(promised) || 0) || until, afterHoursUrgent, ownerUid: ownerUidForTarget(cbKey), ...(promised ? { promisedBy: promised } : {}), ts: clock.now() })
+      const e = callbacks.addPending({ managerKey: cbKey, clientNumber: phone, gcid, serviceRequestId, card: cardText, missed, note: note && night ? withPrevNote(note) : note, ...(topicOnly ? { mergePrev: true } : {}), until: Math.max(Number(until) || 0, Number(promised) || 0) || until, afterHoursUrgent, ownerUid: ownerUidForTarget(cbKey), ...(promised ? { promisedBy: promised } : {}), ts: clock.now() })
       pendingCb.stored = true
       pendingCb.id = e?.id ?? null
       mark('callbackStored')
@@ -2492,7 +2495,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         // «з'єднати не вдалося» й «пропущений дзвінок» були б неправдою)
         ...(kind === 'transfer_failed' ? { failedBy: aiInfo.failedBy || 'dial' } : {}),
         // повторна сесія — нова розмова ElevenLabs: тема, яку клієнт назвав перед з'єднанням (питання не записане; уночі — ні)
-        ...(kind === 'transfer_failed' && !night && aiInfo.transferReason && !aiInfo.note?.question ? { transferReason: aiInfo.transferReason } : {}),
+        ...(kind === 'transfer_failed' && transferNote() ? { transferReason: aiInfo.transferReason } : {}),
         onTool: aiTool,
         onSpeaking: () => {
           const rec = aiInfo?.sessions.find((x) => x.s === sess)
@@ -2543,8 +2546,20 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
         }
         if (aiUrgentOnly() && (args?.topic || aiInfo.note?.topic) !== 'safety') return { ok: false, reason: 'urgent_only', note: 'Уночі черговий приймає лише небезпечні ситуації. Запропонуй записати питання.' }
         if (!aiUrgentOnly() && aiExceptionsOnly() && !['complaint', 'warranty', 'safety'].includes(args?.topic || aiInfo.note?.topic)) return { ok: false, reason: 'exceptions_only', note: 'Оператор доступний лише при претензії, гарантії чи небезпеці. Запиши питання.' }
-        aiInfo.transferReason = String(args?.reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || null
-        aiInfo.transferTopic = NOTE_TOPICS.includes(args?.topic) ? args.topic : null
+        {
+          // Повторний виклик (модель двічі каже «з'єдную», «клієнт чекає з'єднання») не затирає вже названу тему: лишається
+          // перша змістовна (transferTopic); службовий reason — лише поки змістовної немає
+          const r = String(args?.reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || null
+          if (!transferTopic(aiInfo.transferReason) && r) {
+            aiInfo.transferReason = r
+            aiInfo.transferTopic = NOTE_TOPICS.includes(args?.topic) ? args.topic : aiInfo.transferTopic ?? null
+          }
+        }
+        // Передзвін уже стоїть із початку сесії (busy, обговорення, старий режим) — тема й у нього (питання попереднього
+        // дзвінка лишається: mergePrev)
+        if (!aiUrgentOnly() && pendingCb?.stored && pendingCb.id && transferNote()) { // уночі (черговий) — як і було, нижче
+          try { callbacks?.updatePending?.(pendingCb.id, { note: transferNote(), mergePrev: true }) } catch (e) { err('callbacks', e?.message) }
+        }
         if (aiUrgentOnly()) {
           afterHoursUrgent = true
           const lead = urgentLead()
@@ -2581,9 +2596,8 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
   // записав: у передзвін (savePending — не з'єднали, клієнт поклав під час набору) і в картку менеджеру, що приєднується.
   // Уночі (своє меню) — ні: там reason уже йде в передзвін як невідкладне (aiDutyTool), нічні правила не змінюємо
   function transferNote() {
-    if (night || !aiInfo?.transferReason || aiInfo.note?.question) return null
-    const question = transferGist(aiInfo.transferReason)
-    return question ? { question, topic: aiInfo.transferTopic || 'other', urgent: false } : null
+    if (night || aiInfo?.note?.question || !transferTopic(aiInfo?.transferReason)) return null // службовий reason — не тема
+    return { question: transferGist(aiInfo.transferReason), topic: aiInfo.transferTopic || 'other', urgent: false }
   }
   function aiSaveQuestion(args) {
     const question = stripVoiceTags(args?.question).replace(/\s+/g, ' ').trim().slice(0, AI_NOTE_MAX)
@@ -3781,7 +3795,7 @@ export function createFlow({ incoming, config, send, clock, lookup = null, build
             firstXferCode: aiInfo.firstXferCode ?? null,
             note: aiInfo.note ? { topic: aiInfo.note.topic, urgent: aiInfo.note.urgent, callback: aiInfo.note.callback, chars: aiInfo.note.question.length } : null,
             // тема перед з'єднанням (reason transfer_to_manager) — без тексту: тема інструмента й довжина
-            ...(aiInfo.transferReason ? { transferReason: { topic: aiInfo.transferTopic || null, chars: aiInfo.transferReason.length } } : {}),
+            ...(aiInfo.transferReason ? { transferReason: { topic: aiInfo.transferTopic || null, chars: aiInfo.transferReason.length, named: !!transferTopic(aiInfo.transferReason) } } : {}),
             ...(aiInfo.callbackRemoved ? { callbackRemoved: aiInfo.callbackRemoved } : {}), // callback:false зняв стільки перезвонів
             // costUsd — ОЦІНКА шлюзу лише за голос (VG_AI_PRICE_PER_MIN); фактичну ціну gateway.mjs читає за conversationId
             sessions: aiRes.map(({ kind, at, r }) => ({ kind, at, provider: r.provider, model: r.model, durationMs: r.durationMs, end: r.end, toolCalls: r.toolCalls, usage: r.usage, costUsd: r.costUsd, ...(r.conversationId ? { conversationId: r.conversationId } : {}), turns: r.turns.length, errors: r.errors })),
