@@ -312,17 +312,33 @@ test('ШІ: клієнт перебив прощальну фразу — дзв
   assert.ok(p.calls.some((c) => c[0] === 'toolResult' && c[1].callId === 'e2' && c[1].continue === false), 'повторний end_call підтверджено')
 })
 
-test('ШІ: клієнт перебив «з’єдную» перед transfer — з’єднання скасовано, модель відповість знову', async (t) => {
-  const { p, events } = await setup(t)
-  p.emit('ready')
-  p.emit('response_started', {})
-  p.emit('audio', { data: tone(8000, 1.5), itemId: 'conn' })
-  p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
-  p.emit('response_done', {})
-  await sleep(300)
-  p.emit('speech_started')
-  await sleep(2600)
-  assert.equal(events.ends.length, 0, 'дзвінок не завершено й не з’єднано')
+// Рішення власника 2026-12-11 (дзвінок 7048941395: перебивання скасовувало з'єднання, модель про це не знала й 85 с
+// повторювала «з'єдную з оператором» без з'єднання): як із прощанням — з'єднання одразу, фразу обірвано
+test('ШІ: клієнт перебив фразу з’єднання — з’єднання одразу, фразу обірвано, нова мова моделі не грає', async (t) => {
+  for (const ev of ['speech_started', 'interrupted']) {
+    const { p, events, eng } = await setup(t)
+    p.emit('ready')
+    await sleep(30)
+    p.emit('transcript', { role: 'user', text: 'З’єднайте з оператором.' })
+    p.emit('response_started', {})
+    p.emit('audio', { data: tone(8000, 1.5), itemId: 'conn', text: 'Залишайтеся на лінії — з’єдную з оператором. ' })
+    p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
+    p.emit('response_done', {})
+    await sleep(300)
+    const bargedAt = Date.now()
+    p.emit(ev)
+    await until(() => events.ends.length === 1, 1000, `onEnd після ${ev}`)
+    assert.ok(Date.now() - bargedAt < 200, `${ev}: з’єднано через ${Date.now() - bargedAt} мс після перебивання — не одразу`)
+    assert.equal(events.ends[0].action, 'transfer')
+    assert.equal(events.ends[0].barged, true)
+    await until(() => eng.frames.includes('C'), 1000, 'фразу обірвано (скидання черги)')
+    p.emit('audio', { data: tone(8000, 1), itemId: 'conn2', text: 'Залишайтеся на лінії — з’єдную з оператором. ' })
+    await sleep(100)
+    const afterClear = eng.frames.slice(eng.frames.lastIndexOf('C') + 1)
+    assert.ok(!afterClear.includes('A'), `після скидання звук моделі не грав: ${afterClear.join('')}`)
+    assert.ok(eng.played < 12000, `фразу не дограно до кінця: ${eng.played} семплів`)
+    assert.ok(events.logs.some((l) => /перебил фразу соединения/.test(l)))
+  }
 })
 
 test('ШІ: провайдер закрився / фатальна помилка → onEnd ai_error; рушій закрив сокет → engine_closed', async (t) => {
@@ -741,4 +757,23 @@ test('ШІ: фраза «з\'єдную» прозвучала щойно, кл�
     await until(() => events.ends.length === 1, 3000, 'onEnd transfer')
     assert.ok(Math.abs(received(eng) - 3200 - 4800) <= 160, `рушію віддано ${received(eng)} семплів — пропозиція й фраза`)
   }
+})
+
+test('ШІ: модель спершу викликала transfer, клієнт перебив фразу, що прийшла після виклику, — з\'єднання одразу', async (t) => {
+  const { p, events, eng } = await setup(t)
+  p.emit('ready')
+  await sleep(30)
+  p.emit('transcript', { role: 'user', text: 'Оператора.' })
+  p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
+  await sleep(200)
+  p.emit('response_started', {})
+  p.emit('audio', { data: tone(8000, 2), itemId: '7', text: PHRASE })
+  await sleep(300)
+  const bargedAt = Date.now()
+  p.emit('interrupted')
+  await until(() => events.ends.length === 1, 1000, 'onEnd transfer')
+  assert.ok(Date.now() - bargedAt < 200, 'з\'єднано одразу після перебивання')
+  assert.equal(events.ends[0].action, 'transfer')
+  assert.equal(events.ends[0].barged, true)
+  assert.ok(eng.played < 16000, `фразу обірвано: ${eng.played} семплів із 16000`)
 })

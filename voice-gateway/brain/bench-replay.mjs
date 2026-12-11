@@ -7,6 +7,8 @@
 // --brain <тека> — інша версія мозку (git archive попереднього коміту): «до» і «після» на тих самих відповідях моделі.
 //   node voice-gateway/brain/bench-replay.mjs --trace a.json[,b.json] [--brain <тека>] [--label after] [--out r.json]
 //   node voice-gateway/brain/bench-replay.mjs --reanalyze r.json [--out r2.json] — лише перерахувати підсумки збереженого
+// replayFrom у записі траси — з якої мс програвати (типово — LEAD_MS до останньої репліки клієнта перед
+// transfer_to_manager).
 // Звук трас — лише розмір і текст; тут він синтетичний: кожен семпл шматка несе його номер, рушій за ним рахує, що грало.
 import fs from 'node:fs'
 import net from 'node:net'
@@ -201,7 +203,7 @@ async function replayOne(run) {
   if (ti < 0) return { id: run.id, transfer: false }
   const toolT = trace[ti].t
   const lastUser = trace.slice(0, ti).filter((e) => e.ev === 'user_transcript').at(-1)
-  const from = (lastUser ? lastUser.t : Math.max(0, toolT - 8000)) - LEAD_MS
+  const from = run.replayFrom ?? (lastUser ? lastUser.t : Math.max(0, toolT - 8000)) - LEAD_MS
   const { out, audio } = toMessages(trace, from)
   const server = await startAudioServer()
   const ends = []
@@ -255,6 +257,9 @@ async function replayOne(run) {
     toolAfterPhraseMs: sum.toolAfterPhraseMs,
     times: { toolAt, endAt: end?.wall ?? null, phraseEndAt: sum.phraseEndAt, pieces },
     droppedMs: end?.droppedMs ?? 0,
+    barged: end?.barged ?? false,
+    toolAtMs: toolAt ? toolAt - startedAt : null, // від початку програвання
+    endAtMs: end ? end.wall - startedAt : null,
     clearedSamples: eng.cleared,
     logs: logs.filter((l) => /перебил|не проиграна|клиент просит/.test(l)),
   }
@@ -281,7 +286,7 @@ async function main() {
     if (!run.trace) continue
     const r = await replayOne(run)
     results.push(r)
-    process.stdout.write(`${JSON.stringify({ label, id: r.id, action: r.action, phraseCount: r.phraseCount, afterPhrase: r.afterPhrase ? r.afterPhrase.slice(0, 120) : '', dialAfterPhraseMs: r.dialAfterPhraseMs, dialAfterToolMs: r.dialAfterToolMs, toolAfterPhraseMs: r.toolAfterPhraseMs, droppedMs: r.droppedMs, transfer: r.transfer })}\n`)
+    process.stdout.write(`${JSON.stringify({ label, id: r.id, action: r.action, phraseCount: r.phraseCount, afterPhrase: r.afterPhrase ? r.afterPhrase.slice(0, 120) : '', dialAfterPhraseMs: r.dialAfterPhraseMs, dialAfterToolMs: r.dialAfterToolMs, toolAfterPhraseMs: r.toolAfterPhraseMs, barged: r.barged, droppedMs: r.droppedMs, transfer: r.transfer })}\n`)
   }
   const out = arg('--out')
   if (out) fs.writeFileSync(out, `${JSON.stringify({ label, brain, at: new Date().toISOString(), results }, null, 1)}\n`)
