@@ -258,6 +258,7 @@ async function replayOne(run) {
     times: { toolAt, endAt: end?.wall ?? null, phraseEndAt: sum.phraseEndAt, pieces },
     droppedMs: end?.droppedMs ?? 0,
     barged: end?.barged ?? false,
+    bargedBefore: end?.bargedBefore ?? null,
     toolAtMs: toolAt ? toolAt - startedAt : null, // від початку програвання
     endAtMs: end ? end.wall - startedAt : null,
     clearedSamples: eng.cleared,
@@ -286,7 +287,7 @@ async function main() {
     if (!run.trace) continue
     const r = await replayOne(run)
     results.push(r)
-    process.stdout.write(`${JSON.stringify({ label, id: r.id, action: r.action, phraseCount: r.phraseCount, afterPhrase: r.afterPhrase ? r.afterPhrase.slice(0, 120) : '', dialAfterPhraseMs: r.dialAfterPhraseMs, dialAfterToolMs: r.dialAfterToolMs, toolAfterPhraseMs: r.toolAfterPhraseMs, barged: r.barged, droppedMs: r.droppedMs, transfer: r.transfer })}\n`)
+    process.stdout.write(`${JSON.stringify({ label, id: r.id, action: r.action, phraseCount: r.phraseCount, afterPhrase: r.afterPhrase ? r.afterPhrase.slice(0, 120) : '', dialAfterPhraseMs: r.dialAfterPhraseMs, dialAfterToolMs: r.dialAfterToolMs, toolAfterPhraseMs: r.toolAfterPhraseMs, barged: r.barged, bargedBefore: r.bargedBefore, droppedMs: r.droppedMs, transfer: r.transfer })}\n`)
   }
   const out = arg('--out')
   if (out) fs.writeFileSync(out, `${JSON.stringify({ label, brain, at: new Date().toISOString(), results }, null, 1)}\n`)
