@@ -45,16 +45,20 @@ const END_BARGE_MS = 2000
 //   'legacy'), у журналі end.noText, у лозі попередження.
 // Фраза з'єднання — connect-phrase.mjs: дія з'єднання від першої особи («з'єдную», «з'єднаю», «перемикаю», «переводжу
 // вас», «очікуйте з'єднання») чи «залишайтеся … на лінії»; пропозиція, умова й питання («можу з'єднати», «скажіть, і я
-// з'єднаю», «з'єдную … лише тоді, коли…», «З'єднати вас?») — ні. У тій самій відповіді, що й виклик, досить і самого
-// «залишайтеся на лінії»; «нещодавно» й перебивання — лише повна фраза (рівень 2). Повторний transfer_to_manager лише
+// з'єднаю», «з'єдную … лише тоді, коли…», «З'єднати вас?») — ні. У тій самій відповіді, що й виклик, досить будь-якого
+// речення з дією з'єднання чи «залишайтеся на лінії», без огляду на умову (сам виклик показує намір); «нещодавно» й
+// перебивання — лише повна фраза (рівень 2). Повторний transfer_to_manager лише
 // підтверджуємо. Клієнт перебив фразу з'єднання (чи мову моделі після виклику) — з'єднуємо одразу, фразу обриваємо
 // (рішення власника 2026-12-11, bargeIn). Перебив фразу ще до виклику — ElevenLabs виклик скасовує, модель на слова
 // клієнта знову каже фразу й викликає інструмент через 4,5–7 с (замір 11.12, 9 з 9); до виклику шлюз не з'єднує
 // (рішення власника 2026-12-11 «оставить как есть»). Повтор фрази дограємо до кінця й з'єднуємо одразу після нього, як
 // звичайну фразу. Якщо ж у першій відповіді моделі після перебивання фрази немає («Добре.», мовчання) і в ній прийшов
 // виклик (не пізніше BARGED_PHRASE_MS) — з'єднуємо одразу, без очікування фрази й без нової мови моделі. Клієнт після
-// відповіді моделі заговорив знову — це вже нова розмова, правило знято (незалежна перевірка 11.12). У журналі —
-// end.bargedBefore: через скільки після перебивання почався набір, чи модель повторила фразу.
+// перебивання заговорив удруге — це вже нова розмова, правило знято (незалежні перевірки 11.12). У журналі —
+// end.bargedBefore {ms, count, how}: через скільки після першого перебивання почався набір і як — after_repeat (модель
+// повторила фразу, набір після неї), at_call (по виклику одразу), barged_again (клієнт перебив і повтор після виклику).
+// Сказане до інструмента без дії (перевірка заявки, запис питання) — про ту справу: фразою для виклику в тій самій
+// відповіді не рахується (phraseCut).
 const PHRASE_WAIT_MS = 3000
 const PHRASE_RECENT_MS = 20000
 // Звук однієї відповіді ElevenLabs шле порцією швидше за реальний час (шматки через 50–100 мс, між реченнями — до ~0,6 с);
@@ -105,21 +109,23 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
   // перебив (з'єднуємо / завершуємо одразу), bargeAt — коли; before — фразу перебили ще до виклику (phraseBarge)}
   let pendingAction = null
   // Поточна відповідь моделі (від останньої репліки клієнта чи перебивання): чи звук уже грав, його текст, чи був звук
-  // без тексту (alignment); фраза з'єднання в ній (connect-phrase.mjs): turnLevel — 0 / 1 / 2, turnDone — речення фрази
-  // договорено; sentEndQ — коли черга дограє кожне речення; connectPrev — connectAt до цієї відповіді
+  // без тексту (alignment); фраза з'єднання в ній (connect-phrase.mjs): turnLevel — 0 / 1 / 2, turnLoose / turnLooseDone —
+  // є речення з дією з'єднання (без огляду на умову) / його договорено; sentEndQ — коли черга дограє кожне речення;
+  // connectPrev — connectAt до цієї відповіді
   let turnAudio = false
   let turnText = ''
   let turnNoText = false
   let turnLevel = 0
-  let turnDone = false
+  let turnLoose = false // у відповіді є речення з дією з'єднання чи «залишайтеся на лінії» (connect-phrase.mjs, loose)
+  let turnLooseDone = false
   let turnSentDone = 0 // скільки речень відповіді вже договорено
   const sentEndQ = []
   let connectPrev = null
   let lastAudioAt = -Infinity // коли прийшов останній шматок звуку моделі (зокрема не зіграний)
   let qEnd = 0 // коли черга рушія за оцінкою дограє (мс від початку): звук грає в реальному часі
   let connectAt = null // коли за оцінкою дограно останню фразу з'єднання (рівень 2)
-  // Клієнт перебив фразу з'єднання, поки виклику ще не було: {firstAt, at — перше й останнє перебивання, count, responded —
-  // модель після перебивання вже говорила, repeated — і сказала фразу знову}
+  // Клієнт перебив фразу з'єднання, поки виклику ще не було: {firstAt, at — перше й останнє перебивання, count, userTurns —
+  // скільки реплік клієнта після останнього перебивання}
   let phraseBarge = null
   let noTextLogged = false
   // Текст зіграного звуку для розшифровки: playedSq — літери й цифри (squash) по порядку, sqToRaw — де кожна в playedRaw,
@@ -249,11 +255,6 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       addPlayed(text)
       trackPhrase()
     }
-    // Модель відповіла після перебитої фрази з'єднання (phraseBarge): чи сказала фразу знову
-    if (phraseBarge && !pendingAction) {
-      phraseBarge.responded = true
-      if (turnLevel >= 1) phraseBarge.repeated = true
-    }
     if (!spoke) {
       spoke = true
       onSpeaking()
@@ -268,8 +269,22 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     for (let i = turnSentDone; i < n; i++) sentEndQ[i] = qEnd // ці речення доповнив щойно отриманий шматок
     turnSentDone = n && !ph.sentences[n - 1].done ? n - 1 : n
     turnLevel = ph.level
-    turnDone = ph.done
+    turnLoose = ph.loose
+    turnLooseDone = ph.looseDone
     connectAt = ph.strongIdx >= 0 ? sentEndQ[ph.strongIdx] : connectPrev
+  }
+
+  // Інструмент без дії (перевірка заявки, запис питання): сказане до нього — про цю справу, а не фраза з'єднання для
+  // виклику transfer_to_manager у тій самій відповіді («Не кладіть слухавку.» → get_request_status → «Заявки немає» →
+  // виклик раніше фрази). Повна фраза (рівень 2) лишається в connectAt (третя незалежна перевірка 11.12)
+  function phraseCut() {
+    turnText = ''
+    turnLevel = 0
+    turnLoose = false
+    turnLooseDone = false
+    turnSentDone = 0
+    sentEndQ.length = 0
+    connectPrev = connectAt
   }
 
   // Нова відповідь моделі (репліка клієнта чи перебивання): стан відповіді з початку
@@ -278,7 +293,8 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     turnText = ''
     turnNoText = false
     turnLevel = 0
-    turnDone = false
+    turnLoose = false
+    turnLooseDone = false
     turnSentDone = 0
     sentEndQ.length = 0
     connectPrev = connectAt
@@ -316,7 +332,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     // 'open': пропущену порцію з фразою скінчено (речення фрази договорено; без тексту — за самою паузою) — після паузи
     // вже нова відповідь моделі (повтор, «триває з'єднання»): мітка, звук не граємо. Пауза посеред недоговореної фрази —
     // ще та сама фраза (незалежна перевірка 11.12)
-    if (xfer?.gate === 'open' && xfer.admitted && gap >= BURST_GAP_MS && (turnDone || !turnText)) placeActionMark()
+    if (xfer?.gate === 'open' && xfer.admitted && gap >= BURST_GAP_MS && (turnLooseDone || !turnText)) placeActionMark()
     if (xfer?.gate === 'closed') {
       // з'єднання прийнято, фразу з'єднання зіграно: повтор, «триває з'єднання» тощо клієнт не чує (TRANSFER_GATE)
       xfer.droppedMs += pcmMs(pcm.length, provider.engineRate)
@@ -338,7 +354,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     playModel(itemId, pcm, text)
     // Чекаємо, поки фраза перед дією прийде вся: кожен шматок звуку моделі — вікно ACTION_SETTLE_MS заново (з'єднання,
     // фразу вже договорено, — BURST_GAP_MS: далі хіба кінець порції)
-    if (pendingAction && pendingAction.markId == null) later('settle', xfer?.gate === 'open' && turnDone ? BURST_GAP_MS : ACTION_SETTLE_MS, onSettle)
+    if (pendingAction && pendingAction.markId == null) later('settle', xfer?.gate === 'open' && turnLooseDone ? BURST_GAP_MS : ACTION_SETTLE_MS, onSettle)
     // Мітку вже поставлено, а звук фрази ще йде (друге речення після response_done) — мітку переносимо в новий кінець
     // черги: стара повернеться з іншим id і буде пропущена
     else if (pendingAction && pendingAction.markId != null) {
@@ -361,8 +377,8 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       connectAt = null
       if (!pendingAction) {
         const t = now()
-        if (phraseBarge) Object.assign(phraseBarge, { at: t, count: phraseBarge.count + 1, responded: false })
-        else phraseBarge = { firstAt: t, at: t, count: 1, responded: false, repeated: false }
+        if (phraseBarge) Object.assign(phraseBarge, { at: t, count: phraseBarge.count + 1, userTurns: 0 })
+        else phraseBarge = { firstAt: t, at: t, count: 1, userTurns: 0 }
       }
     }
     startTurn()
@@ -410,6 +426,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
   // ---------- інструменти ----------
 
   async function onToolCall({ callId, name, args }) {
+    if (!AFTER_SPEECH[name]) phraseCut()
     const started = now()
     const doneAtCall = doneCount
     let output
@@ -449,13 +466,15 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       later('action', ACTION_WAIT_MS, () => fireAction('timeout'))
       if (action === 'transfer') {
         // TRANSFER_GATE: фраза з'єднання в цій відповіді (за текстом звуку) чи дограна щойно перед нею (PHRASE_RECENT_MS)
-        const saidNow = turnLevel >= 1
+        // у тій самій відповіді досить будь-якого речення з дією з'єднання чи «залишайтеся на лінії» (loose): виклик сам
+        // показує намір; сказане до інструмента без дії сюди не входить (phraseCut)
+        const saidNow = turnLoose
         // Клієнт перебив фразу з'єднання ще до виклику, і це виклик із першої відповіді моделі після того
         const pb = phraseBarge && now() - phraseBarge.at < BARGED_PHRASE_MS ? phraseBarge : null
         phraseBarge = null
         if (pb && !saidNow) {
           // фрази в цій відповіді немає («Добре.», мовчання) — з'єднуємо одразу: чергу скинуто, нової мови моделі не граємо
-          Object.assign(pendingAction, { gate: 'closed', admitted: false, droppedMs: 0, muted: 0, sqFrom: turnSqFrom, barged: true, before: pb })
+          Object.assign(pendingAction, { gate: 'closed', admitted: false, droppedMs: 0, muted: 0, sqFrom: turnSqFrom, barged: true, before: pb, atCall: true })
           log('ИИ: клиент перебил фразу соединения до вызова, модель фразу не повторила — по вызову соединяю сразу, новую речь модели не играю')
           if (!conn || conn.closed) return fireAction('barged')
           items.clear()
@@ -466,7 +485,6 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
         }
         if (pb) {
           // модель на слова клієнта знову сказала фразу (замір 11.12, 9 з 9) — дограємо її й з'єднуємо, як звичайно
-          pb.repeated = true
           log('ИИ: клиент перебил фразу соединения до вызова, модель повторила фразу — соединяю, как только она доиграна')
         }
         const saidRecently = connectAt != null && now() - connectAt < PHRASE_RECENT_MS
@@ -476,7 +494,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
         const gate = saidNow ? (burst ? 'open' : 'closed') : saidRecently ? 'closed' : noText ? 'legacy' : 'open'
         Object.assign(pendingAction, { gate, admitted: saidNow && burst, droppedMs: 0, muted: 0, sqFrom: turnSqFrom, ...(pb ? { before: pb } : {}) })
         if (gate === 'closed') placeActionMark()
-        else if (gate === 'open') later('settle', !pendingAction.admitted ? phraseWaitMs : turnDone ? BURST_GAP_MS : ACTION_SETTLE_MS, onSettle)
+        else if (gate === 'open') later('settle', !pendingAction.admitted ? phraseWaitMs : turnLooseDone ? BURST_GAP_MS : ACTION_SETTLE_MS, onSettle)
         else {
           // без тексту звуку фразу не розпізнати — як до 11.12 (e167d0f), з попередженням
           noTextWarn(pendingAction)
@@ -553,16 +571,16 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
   function fireAction(why) {
     if (!pendingAction || ended) return
     settleHeld(pendingAction)
-    const { action, droppedMs = 0, muted = 0, noText = false, before = null, bargeAt = null } = pendingAction
+    const { action, droppedMs = 0, muted = 0, noText = false, before = null, bargeAt = null, atCall = false } = pendingAction
     pendingAction = null
     log(`ИИ: ${action === 'transfer' ? 'клиент просит менеджера' : 'завершаю разговор'} (${why})${droppedMs ? `; речь модели после фразы соединения не проиграна: ${(droppedMs / 1000).toFixed(1)} с` : ''}`)
     // Для журналу: droppedMs / muted — скільки мови моделі після фрази з'єднання клієнт не почув (TRANSFER_GATE); barged —
     // клієнт перебив фразу прийнятого з'єднання чи прощання, дію виконано за bargeMs після перебивання; bargedBefore —
-    // перебив фразу ще до виклику: набір через ms після першого перебивання, count — скільки разів, repeated — модель
-    // сказала фразу знову (клієнт її чув)
+    // перебив фразу ще до виклику: набір через ms після першого перебивання, count — скільки разів, how — як пішов набір
+    // (after_repeat — після дограного повтору фрази, at_call — по виклику одразу, barged_again — перебили й повтор)
     const extra = {}
     if (bargeAt != null) Object.assign(extra, { barged: true, bargeMs: Math.round(now() - bargeAt) })
-    if (before) extra.bargedBefore = { ms: Math.round(now() - before.firstAt), count: before.count, repeated: before.repeated }
+    if (before) extra.bargedBefore = { ms: Math.round(now() - before.firstAt), count: before.count, how: atCall ? 'at_call' : bargeAt != null ? 'barged_again' : 'after_repeat' }
     finish({ reason: 'tool', action, ...extra, ...(droppedMs ? { droppedMs: Math.round(droppedMs) } : {}), ...(muted ? { muted } : {}), ...(noText ? { noText: true } : {}) })
   }
 
@@ -591,9 +609,10 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       if (!t) return
       if (role === 'user') {
         callerActive()
-        // Модель уже відповіла на перебивання фрази з'єднання, а клієнт говорить знову — нова розмова: виклик, що прийде
-        // далі, — уже не продовження перебитого з'єднання (незалежна перевірка 11.12)
-        if (phraseBarge?.responded) phraseBarge = null
+        // Друга репліка клієнта після перебивання фрази з'єднання — нова розмова: виклик, що прийде далі, — уже не
+        // продовження перебитого з'єднання (незалежні перевірки 11.12; перша репліка — сама репліка-перебивання, її текст
+        // буває, що приходить і після звуку відповіді)
+        if (phraseBarge && ++phraseBarge.userTurns >= 2) phraseBarge = null
         // репліка клієнта — далі нова відповідь моделі (TRANSFER_GATE)
         startTurn()
         const open = turns.find((x) => x.speaker === 'client' && x.pending)
