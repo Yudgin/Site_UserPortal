@@ -3,7 +3,7 @@
 // (GET /v1/convai/conversation/get-signed-url, ключ із Secret Manager) і переозначення: інструкції, перша фраза, мова,
 // голос, межа тривалості, набір інструментів (tool_ids). Звук в обидва боки — PCM16 8 кГц, рушію нічого не перетворюємо.
 //   до сервера: conversation_initiation_client_data, {user_audio_chunk}, pong, client_tool_result, contextual_update
-//   від сервера: conversation_initiation_metadata (+ немає queue_status) → ready, audio → audio, interruption →
+//   від сервера: conversation_initiation_metadata (+ немає queue_status) → ready, audio (+ текст шматка з alignment) → audio, interruption →
 //   interrupted, user_transcript / agent_response(_correction) → transcript, tentative_user_transcript → user_activity,
 //   client_tool_call → tool_call, agent_response_complete → response_done, ping, queue_status 'waiting' → фатальна помилка
 // Перебивання ElevenLabs помічає сам (своя модель черговості) і обрізає відповідь сам: ми лише скидаємо чергу рушія й
@@ -152,7 +152,10 @@ export function makeElevenLabsProvider({
           }
           if (quietTimer) clearTimeout(quietTimer)
           quietTimer = setTimeout(done, QUIET_DONE_MS)
-          s.emit('audio', { data: Buffer.from(e.audio_base_64, 'base64'), itemId: String(e.event_id ?? '') })
+          // alignment.chars — текст цього шматка звуку (з голосовими тегами): шлюз за ним знає, чи фраза з'єднання вже
+          // прозвучала й чи скінчилось речення (agent.mjs); немає вирівнювання — text null
+          const chars = e.alignment?.chars
+          s.emit('audio', { data: Buffer.from(e.audio_base_64, 'base64'), itemId: String(e.event_id ?? ''), text: Array.isArray(chars) ? chars.join('') : null })
           if (e.is_final === true) done()
           return
         }

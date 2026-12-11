@@ -14,6 +14,8 @@
 // reason 'ai_error' | 'max_duration' | 'idle' | 'engine_closed' | те, що передав stop().
 // Тиша — лише з боку співрозмовника: його репліки, події провайдера про його голос і власна проста VAD на звуку рушія.
 // Звук моделі тишу не перериває (ElevenLabs сам перепитує кожні кілька секунд — інакше дзвінок не скінчився б ніколи).
+// З'єднання (transfer_to_manager) прийнято — клієнт чує фразу з'єднання один раз, набір починається, щойно її дограно, і
+// нової мови моделі після неї не чує (рішення власника 2026-12-11 «да, убери повтор»): див. TRANSFER_GATE нижче.
 import { Resampler, encodeG711, decodeG711, pcmMs, rms } from './pcm.mjs'
 import { cleanAiTranscript } from './transcript.mjs'
 
@@ -26,6 +28,26 @@ const ACTION_SETTLE_MS = 1500
 // Клієнт перебив прощання перед end_call (сам прощається): дзвінок однаково завершуємо через стільки, нову відповідь
 // моделі не граємо — рішення власника 2026-12-02 (дзвінок 7033777910: ШІ прощався тричі, бо перебивання скасовувало відбій)
 const END_BARGE_MS = 2000
+// TRANSFER_GATE. ElevenLabs викликає transfer_to_manager, коли фразу перед ним за його відліком уже дограно, а після
+// виклику (інструмент без відповіді, expects_response=false) модель буває, що говорить ще: повтор фрази, «Будь ласка,
+// зачекайте…, триває з'єднання», «Перемикаю ваш дзвінок…» (дзвінки 7052219172, 7050985377, 7043552958; замір 11.12) —
+// клієнт чув фразу двічі, а набір запізнювався на 2–4 с. Тепер звук моделі після прийнятого з'єднання проходить лише як
+// фраза з'єднання: у цій відповіді (від останньої репліки клієнта чи перебивання) вона вже прозвучала — мітку ставимо
+// одразу, решту не граємо (gate 'closed'); почалась, але речення ще не дограно (звук іде й після виклику) — дограємо
+// речення ('tail'); фрази ще не було (модель спершу викликала інструмент) — граємо першу відповідь після виклику і
+// чекаємо її не довше PHRASE_WAIT_MS ('open'). Фразу шукаємо за текстом звуку (вирівнювання ElevenLabs, CONNECT_RE);
+// провайдер без тексту — «у цій відповіді звук уже грав». Фраза «з'єдную» / «залишайтеся на лінії» прозвучала раніше, ніж
+// за PHRASE_RECENT_MS до виклику (клієнт устиг сказати «Добре» чи «Алло», модель — ще щось), — теж 'closed': удруге її
+// не граємо. Пропозиція «можу з'єднати» за таку фразу не йде (CONNECTING_NOW_RE). Повторний transfer_to_manager лише
+// підтверджуємо.
+const PHRASE_WAIT_MS = 3000
+const PHRASE_RECENT_MS = 20000
+// фраза з'єднання будь-яким формулюванням у відповіді, що закінчилась викликом (текст — малими)
+const CONNECT_RE = /з['’ʼ`]?[єе]дн|залишайтес|перемика|соедин|оставайтес/
+const CONNECTING_NOW_RE = /з['’ʼ`]?[єе]дную|залишайтес|перемикаю|соединяю|оставайтес/ // «з'єдную зараз», не пропозиція
+const SENTENCE_END_RE = /[.!?…]["»”)\]]*\s*$/
+// Порівняння тексту репліки з текстом звуку: без голосових тегів ([neutral]), розділових знаків і пробілів
+const squash = (s) => String(s || '').toLowerCase().replace(/\[[^\]]*\]/g, '').replace(/[^\p{L}\p{N}]+/gu, '')
 const EARLY_AUDIO_MAX_MS = 30000 // звук моделі до під'єднання рушія (привітання) — тримаємо не більше
 // Проста VAD на голосі співрозмовника (звук рушія): гучних кадрів (RMS вище порога) набралось у вікні стільки — він
 // говорить, відлік тиші заново. Відлік перезапускаємо не частіше за VAD_THROTTLE_MS.
@@ -48,6 +70,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
   const maxMs = (Number(limits.maxSec) || 300) * 1000
   const wrapMs = Math.max(0, maxMs - (Number(limits.wrapSec) || 30) * 1000)
   const idleMs = (Number(limits.idleSec) || 20) * 1000
+  const phraseWaitMs = Number(limits.phraseWaitMs) > 0 ? Number(limits.phraseWaitMs) : PHRASE_WAIT_MS
   const t0 = clock.now()
   let state = 'new' // new → connecting → live → ended
   let conn = null
@@ -60,7 +83,13 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
   let toIn = null // рушій → модель
   let toOut = null // модель → рушій
   let markSeq = 1
-  let pendingAction = null // {action, markId, ready — мітку пора ставити, але рушій ще не під'єднався}
+  // {action, markId, ready — мітку пора ставити, але рушій ще не під'єднався; для transfer ще gate ('open' | 'tail' |
+  // 'closed', TRANSFER_GATE), admitted — після виклику звук фрази вже пропущено, heard — його текст, droppedMs, muted}
+  let pendingAction = null
+  // Поточна відповідь моделі (від останньої репліки клієнта чи перебивання): чи звук уже грав і його текст
+  let turnAudio = false
+  let turnText = ''
+  let connectAt = null // коли востаннє грала фраза «з'єдную» / «залишайтеся на лінії» (CONNECTING_NOW_RE)
   let responding = false
   let doneCount = 0 // скільки response_done прийшло (чи закінчилась відповідь, поки виконувався інструмент дії)
   let idleCount = 0
@@ -158,7 +187,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     }
   }
 
-  function playModel(itemId, pcm) {
+  function playModel(itemId, pcm, text = null) {
     let it = items.get(itemId)
     if (!it) {
       it = { start: conn.sentSamples, samples: 0, t: now() }
@@ -167,28 +196,45 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     curItem = itemId
     it.samples += Math.floor(pcm.length / 2)
     conn.play(pcm)
+    turnAudio = true
+    if (text) {
+      turnText += text
+      if (CONNECTING_NOW_RE.test(turnText.toLowerCase())) connectAt = now()
+    }
     if (!spoke) {
       spoke = true
       onSpeaking()
     }
   }
 
-  function onModelAudio({ data, itemId }) {
+  function onModelAudio({ data, itemId, text = null }) {
     if (ended) return
     if (pendingAction?.barged) return // прощання перебили — дзвінок завершується, нову відповідь моделі не граємо
     const pcm = toOut(data)
     if (!pcm.length) return
+    const xfer = pendingAction?.action === 'transfer' ? pendingAction : null
+    if (xfer?.gate === 'closed') {
+      // з'єднання прийнято, фразу з'єднання зіграно: повтор, «триває з'єднання» тощо клієнт не чує (TRANSFER_GATE)
+      xfer.droppedMs += pcmMs(pcm.length, provider.engineRate)
+      return
+    }
     // Чекаємо, поки фраза перед дією прийде вся: кожен шматок звуку моделі — вікно ACTION_SETTLE_MS заново
     if (pendingAction && pendingAction.markId == null) later('settle', ACTION_SETTLE_MS, onSettle)
+    if (xfer) {
+      xfer.admitted = true
+      if (text) xfer.heard += text
+    }
     if (!conn || conn.closed) {
       // рушій ще не під'єднався (привітання прийшло раніше) — тримаємо, але не безмежно
       if (state === 'connecting' && earlyMs < EARLY_AUDIO_MAX_MS) {
-        early.push({ itemId, pcm })
+        early.push({ itemId, pcm, text })
         earlyMs += pcmMs(pcm.length, provider.engineRate)
       }
       return
     }
-    playModel(itemId, pcm)
+    playModel(itemId, pcm, text)
+    // 'tail': речення фрази з'єднання, почате до виклику, дограно — далі звук моделі не граємо, мітка в кінці черги
+    if (xfer?.gate === 'tail' && (!text || SENTENCE_END_RE.test(turnText))) return placeActionMark()
     // Мітку вже поставлено, а звук фрази ще йде (друге речення після response_done) — мітку переносимо в новий кінець
     // черги: стара повернеться з іншим id і буде пропущена
     if (pendingAction && pendingAction.markId != null) {
@@ -205,6 +251,10 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     // Адаптер на перебивання response_done не шле: перебита відповідь уже не триває (інакше наступна дія чекала б
     // response_done, якого не буде, аж до ACTION_WAIT_MS)
     responding = false
+    // далі — нова відповідь моделі (TRANSFER_GATE: фраза з'єднання, перебита клієнтом, не вважається зіграною)
+    if (CONNECTING_NOW_RE.test(turnText.toLowerCase())) connectAt = null
+    turnAudio = false
+    turnText = ''
     if (truncate) turns.push({ speaker: 'client', start: now(), end: null, text: '', pending: true })
     if (!conn || conn.closed) return
     if (pendingAction?.action === 'end') {
@@ -263,9 +313,11 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       safe('tool_result', () => p.toolResult({ callId, name, output, continue: false }))
       return
     }
-    if (action && accepted && pendingAction?.action === 'transfer' && action === 'end') {
+    if (action && accepted && pendingAction?.action === 'transfer') {
       // З'єднання важливіше за відбій: модель буває, що одразу після transfer_to_manager викликає ще й end_call (жива
-      // проба 17.10 — клієнт попросив менеджера, а дзвінок поклали). end_call лише підтверджуємо, з'єднання лишається
+      // проба 17.10 — клієнт попросив менеджера, а дзвінок поклали). end_call лише підтверджуємо, з'єднання лишається.
+      // Повторний transfer_to_manager (модель знову «з'єдную») — так само лише підтверджуємо: з'єднання вже чекає кінця
+      // фрази, мітку й TRANSFER_GATE не чіпаємо
       toolCalls[toolCalls.length - 1].ignored = 'transfer_pending'
       safe('tool_result', () => p.toolResult({ callId, name, output, continue: false }))
       return
@@ -277,6 +329,17 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       pendingAction = { action, markId: null, ready: false }
       safe('tool_result', () => p.toolResult({ callId, name, output, continue: false }))
       later('action', ACTION_WAIT_MS, () => fireAction('timeout'))
+      if (action === 'transfer') {
+        // TRANSFER_GATE: чи прозвучала фраза з'єднання в цій відповіді (за текстом звуку; без тексту — чи звук узагалі був)
+        // або щойно перед нею (PHRASE_RECENT_MS)
+        const saidNow = turnText ? CONNECT_RE.test(turnText.toLowerCase()) : turnAudio
+        const saidRecently = connectAt != null && now() - connectAt < PHRASE_RECENT_MS
+        const gate = !saidNow && !saidRecently ? 'open' : saidNow && turnText && !SENTENCE_END_RE.test(turnText) ? 'tail' : 'closed'
+        Object.assign(pendingAction, { gate, admitted: false, heard: '', droppedMs: 0, muted: 0 })
+        if (gate === 'closed') placeActionMark()
+        else later('settle', gate === 'open' ? phraseWaitMs : ACTION_SETTLE_MS, onSettle)
+        return
+      }
       if (doneCount > doneAtCall && !responding) placeActionMark()
       else later('settle', ACTION_SETTLE_MS, onSettle)
       return
@@ -285,15 +348,20 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
   }
 
   // Вікно ACTION_SETTLE_MS минуло без нового звуку моделі. Відповідь ще триває — мітку поставить її response_done
-  // (не прийде — спрацює ACTION_WAIT_MS).
+  // (не прийде — спрацює ACTION_WAIT_MS). З'єднання, після виклику якого фраза так і не прийшла за PHRASE_WAIT_MS, —
+  // з'єднуємо без неї.
   function onSettle() {
-    if (!pendingAction || pendingAction.markId != null || responding) return
+    if (!pendingAction || pendingAction.markId != null) return
+    const waitedPhrase = pendingAction.action === 'transfer' && pendingAction.gate === 'open' && !pendingAction.admitted
+    if (responding && !waitedPhrase) return
     placeActionMark()
   }
 
-  // Мітка в кінці черги рушія: коли рушій її поверне, фразу дограно. Ставиться один раз на дію.
+  // Мітка в кінці черги рушія: коли рушій її поверне, фразу дограно. Ставиться один раз на дію. З'єднання: далі звук
+  // моделі не граємо (TRANSFER_GATE 'closed').
   function placeActionMark() {
     if (!pendingAction || pendingAction.markId != null) return
+    if (pendingAction.action === 'transfer') pendingAction.gate = 'closed'
     cancel('settle')
     if (state === 'connecting') {
       pendingAction.ready = true // рушій ще не під'єднався: мітку поставимо після раннього звуку
@@ -306,10 +374,11 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
 
   function fireAction(why) {
     if (!pendingAction || ended) return
-    const { action } = pendingAction
+    const { action, droppedMs = 0, muted = 0 } = pendingAction
     pendingAction = null
-    log(`ИИ: ${action === 'transfer' ? 'клиент просит менеджера' : 'завершаю разговор'} (${why})`)
-    finish({ reason: 'tool', action })
+    log(`ИИ: ${action === 'transfer' ? 'клиент просит менеджера' : 'завершаю разговор'} (${why})${droppedMs ? `; речь модели после фразы соединения не проиграна: ${(droppedMs / 1000).toFixed(1)} с` : ''}`)
+    // droppedMs / muted — скільки мови моделі після фрази з'єднання клієнт не почув (TRANSFER_GATE), для журналу
+    finish({ reason: 'tool', action, ...(droppedMs ? { droppedMs: Math.round(droppedMs) } : {}), ...(muted ? { muted } : {}) })
   }
 
   // ---------- провайдер ----------
@@ -327,6 +396,8 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     p.on('response_done', () => {
       responding = false
       doneCount++
+      // З'єднання, фразу якого після виклику ще чекаємо ('open', звуку ще не було): це кінець попередньої відповіді
+      if (pendingAction?.action === 'transfer' && pendingAction.gate === 'open' && !pendingAction.admitted) return
       if (pendingAction) placeActionMark()
     })
     p.on('tool_call', (tc) => { onToolCall(tc) })
@@ -335,6 +406,9 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       if (!t) return
       if (role === 'user') {
         callerActive()
+        // репліка клієнта — далі нова відповідь моделі (TRANSFER_GATE)
+        turnAudio = false
+        turnText = ''
         const open = turns.find((x) => x.speaker === 'client' && x.pending)
         if (open) {
           open.text = t
@@ -346,6 +420,14 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
         const last = [...turns].reverse().find((x) => x.speaker === 'ai')
         if (last) last.text = t
       } else {
+        // Репліка моделі після прийнятого з'єднання, звук якої не грав (TRANSFER_GATE), — клієнт її не чув: у розшифровку
+        // не йде, лише лічильник. Порівнюємо з текстом зіграного звуку цієї відповіді; тексту звуку немає — як раніше
+        const x = pendingAction?.action === 'transfer' && pendingAction.gate === 'closed' ? pendingAction : null
+        const played = x ? squash(turnText + x.heard) : ''
+        if (x && played && !played.includes(squash(t))) {
+          x.muted++
+          return
+        }
         const it = itemId ? items.get(itemId) : null
         turns.push({ speaker: 'ai', start: it?.t ?? now(), end: now(), text: t })
       }
@@ -403,7 +485,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       token = null
       wireConn(c)
       state = 'live'
-      for (const e of early) playModel(e.itemId, e.pcm)
+      for (const e of early) playModel(e.itemId, e.pcm, e.text)
       early = []
       earlyMs = 0
       maybeGreet()
