@@ -15,7 +15,8 @@
 // Тиша — лише з боку співрозмовника: його репліки, події провайдера про його голос і власна проста VAD на звуку рушія.
 // Звук моделі тишу не перериває (ElevenLabs сам перепитує кожні кілька секунд — інакше дзвінок не скінчився б ніколи).
 // З'єднання (transfer_to_manager) прийнято — клієнт чує фразу з'єднання один раз, набір починається, щойно її дограно, і
-// нової мови моделі після неї не чує (рішення власника 2026-12-11 «да, убери повтор»): див. TRANSFER_GATE нижче.
+// нової мови моделі після неї не чує (рішення власника 2026-12-11 «да, убери повтор»): див. TRANSFER_GATE нижче. Клієнт
+// перебив цю фразу — з'єднуємо одразу (рішення власника 2026-12-11, як із прощанням 02.12).
 import { Resampler, encodeG711, decodeG711, pcmMs, rms } from './pcm.mjs'
 import { cleanAiTranscript } from './transcript.mjs'
 
@@ -39,7 +40,8 @@ const END_BARGE_MS = 2000
 // провайдер без тексту — «у цій відповіді звук уже грав». Фраза «з'єдную» / «залишайтеся на лінії» прозвучала раніше, ніж
 // за PHRASE_RECENT_MS до виклику (клієнт устиг сказати «Добре» чи «Алло», модель — ще щось), — теж 'closed': удруге її
 // не граємо. Пропозиція «можу з'єднати» за таку фразу не йде (CONNECTING_NOW_RE). Повторний transfer_to_manager лише
-// підтверджуємо.
+// підтверджуємо. Клієнт перебив фразу з'єднання (чи мову моделі після виклику) — з'єднуємо одразу, фразу обриваємо
+// (рішення власника 2026-12-11, bargeIn).
 const PHRASE_WAIT_MS = 3000
 const PHRASE_RECENT_MS = 20000
 // фраза з'єднання будь-яким формулюванням у відповіді, що закінчилась викликом (текст — малими)
@@ -257,6 +259,11 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     turnText = ''
     if (truncate) turns.push({ speaker: 'client', start: now(), end: null, text: '', pending: true })
     if (!conn || conn.closed) return
+    // З'єднання прийнято, а клієнт заговорив, поки грає фраза з'єднання (чи модель після виклику): з'єднуємо одразу —
+    // фразу обриває скидання черги нижче, нової мови моделі клієнт не чує (рішення власника 2026-12-11, як прощання
+    // 02.12; удень і вночі, зокрема черговий). Раніше перебивання скасовувало з'єднання, а модель про це не знала:
+    // дзвінок 7048941395 — 85 с «з'єдную з оператором» / «Ви ще на лінії?» без з'єднання
+    const xferBarged = pendingAction?.action === 'transfer'
     if (pendingAction?.action === 'end') {
       if (!pendingAction.barged) {
         log('ИИ: клиент перебил прощание — разговор всё равно завершаю через 2 с')
@@ -265,11 +272,12 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
         cancel('settle')
         later('action', END_BARGE_MS, () => fireAction('barged'))
       }
-    } else if (pendingAction) {
-      log('ИИ: клиент перебил фразу перед действием — действие отменено, модель ответит снова')
-      cancel('action')
+    } else if (xferBarged) {
+      log('ИИ: клиент перебил фразу соединения — соединяю сразу, новую речь модели не играю')
+      pendingAction.barged = true
+      pendingAction.gate = 'closed'
+      pendingAction.markId = null
       cancel('settle')
-      pendingAction = null
     }
     const itemId = curItem
     const it = itemId ? items.get(itemId) : null
@@ -287,6 +295,7 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
       if (rel >= it.samples) return // дограно повністю
       safe('truncate', () => p.truncate({ itemId, audioEndMs: Math.round(pcmMs(rel * 2, conn.rate)) }))
     })
+    if (xferBarged) fireAction('barged') // чергу скинуто — з'єднуємо, не чекаючи кінця фрази
   }
 
   // ---------- інструменти ----------
@@ -377,8 +386,9 @@ export function createAgent({ call, server, provider, connectOpts, onTool, onSpe
     const { action, droppedMs = 0, muted = 0 } = pendingAction
     pendingAction = null
     log(`ИИ: ${action === 'transfer' ? 'клиент просит менеджера' : 'завершаю разговор'} (${why})${droppedMs ? `; речь модели после фразы соединения не проиграна: ${(droppedMs / 1000).toFixed(1)} с` : ''}`)
-    // droppedMs / muted — скільки мови моделі після фрази з'єднання клієнт не почув (TRANSFER_GATE), для журналу
-    finish({ reason: 'tool', action, ...(droppedMs ? { droppedMs: Math.round(droppedMs) } : {}), ...(muted ? { muted } : {}) })
+    // droppedMs / muted — скільки мови моделі після фрази з'єднання клієнт не почув (TRANSFER_GATE), barged — клієнт
+    // перебив фразу (з'єднання / прощання), дію виконано однаково; для журналу
+    finish({ reason: 'tool', action, ...(why === 'barged' ? { barged: true } : {}), ...(droppedMs ? { droppedMs: Math.round(droppedMs) } : {}), ...(muted ? { muted } : {}) })
   }
 
   // ---------- провайдер ----------
