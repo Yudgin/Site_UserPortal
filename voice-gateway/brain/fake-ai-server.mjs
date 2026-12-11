@@ -16,7 +16,8 @@
 //   toolFirst у кроці — client_tool_call ДО звуку фрази кроку (як execution_mode 'immediate': виклик випереджає звук);
 //   queued — агент на ліміті з чергою: після metadata queue_status 'waiting' і тон утримання звичайними audio, без
 //   першої фрази (справжній сервер так тримає до 180 с); tentative — tentative_user_transcript на початку репліки
-//   клієнта. Тексти contextual_update — у contextualTexts.
+//   клієнта. Тексти contextual_update — у contextualTexts. Звук фрази з текстом несе alignment.chars (текст порівну між
+//   шматками, як у справжнього сервера); alignment:false у сценарії — без нього (запасний режим шлюзу).
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -109,8 +110,13 @@ export function startFakeElevenLabs({ port = 0, host = '127.0.0.1', script = {},
       eventId++
       const id = eventId
       const pcm = toneB64(sec)
-      // шматки по 100 мс одразу (сервер віддає швидше, ніж звучить)
-      for (let i = 0; i < pcm.length; i += 1600) send({ type: 'audio', audio_event: { audio_base_64: pcm.subarray(i, i + 1600).toString('base64'), event_id: id } })
+      // шматки по 100 мс одразу (сервер віддає швидше, ніж звучить); текст фрази — порівну між шматками (alignment.chars)
+      const n = Math.ceil(pcm.length / 1600)
+      const per = text && script.alignment !== false ? Math.ceil(text.length / n) : 0
+      for (let i = 0, k = 0; i < pcm.length; i += 1600, k++) {
+        const alignment = per ? { alignment: { chars: Array.from(text.slice(k * per, (k + 1) * per)) } } : {}
+        send({ type: 'audio', audio_event: { audio_base_64: pcm.subarray(i, i + 1600).toString('base64'), event_id: id, ...alignment } })
+      }
       if (text) send({ type: 'agent_response', agent_response_event: { agent_response: text, event_id: id } })
       speakingUntil = Math.max(Date.now(), speakingUntil) + sec * 1000
       return id

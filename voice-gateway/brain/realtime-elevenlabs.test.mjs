@@ -67,6 +67,8 @@ test('ElevenLabs: підписана адреса з ключем, переоз�
   assert.equal(bytes, 8000) // 0,5 с × 8000 × 2 байти
   assert.equal(ev.started, 1)
   assert.deepEqual(ev.transcripts[0], { role: 'assistant', text: 'Вітаю!', itemId: '1' })
+  // текст шматків звуку (alignment.chars) — у події audio: шлюз за ним розпізнає фразу з'єднання (agent.mjs TRANSFER_GATE)
+  assert.equal(ev.audio.map((a) => a.text).join(''), 'Вітаю!')
   assert.equal(s.conversationId, 'conv_fake_1')
   s.close()
   await until(() => srv.rec.closes.some((c) => c.by === 'client' && c.code === 1000), 2000, 'клієнт закрив 1000')
@@ -288,5 +290,18 @@ test('ElevenLabs: tentative_user_transcript (довга репліка кліє�
   await speak(s, 0.3)
   await until(() => ev.activity >= 1, 2000, 'user_activity')
   assert.equal(srv.rec.userTurns, 0, 'репліка ще не скінчилась — активність уже є')
+  s.close()
+})
+
+test('ElevenLabs: немає alignment у звуку — text null (шлюз тоді фразу не розпізнає й з\'єднує як раніше)', async (t) => {
+  const srv = startFakeElevenLabs({ script: { firstSec: 0.3, alignment: false } })
+  await srv.ready
+  t.after(() => srv.close())
+  const p = makeElevenLabsProvider({ getApiKey: async () => 'test-key', agentId: 'agent_x', apiBase: srv.apiBase })
+  const s = p.connect({ instructions: 'x', firstMessage: 'Вітаю!' })
+  const ev = collect(s)
+  await until(() => ev.done >= 1, 3000, 'перша фраза завершена')
+  assert.ok(ev.audio.length >= 3)
+  assert.ok(ev.audio.every((a) => a.text === null), 'без alignment — null, не порожній рядок')
   s.close()
 })

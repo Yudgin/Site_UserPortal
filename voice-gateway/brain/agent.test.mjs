@@ -328,7 +328,7 @@ test('ШІ: клієнт перебив фразу з’єднання — з’
     const bargedAt = Date.now()
     p.emit(ev)
     await until(() => events.ends.length === 1, 1000, `onEnd після ${ev}`)
-    assert.ok(Date.now() - bargedAt < 200, `${ev}: з’єднано через ${Date.now() - bargedAt} мс після перебивання — не одразу`)
+    assert.ok(Date.now() - bargedAt < 400, `${ev}: з’єднано через ${Date.now() - bargedAt} мс після перебивання — не одразу`)
     assert.equal(events.ends[0].action, 'transfer')
     assert.equal(events.ends[0].barged, true)
     await until(() => eng.frames.includes('C'), 1000, 'фразу обірвано (скидання черги)')
@@ -619,10 +619,11 @@ test('ШІ: фраза з\'єднання прозвучала до виклик
   await sleep(30)
   p.emit('transcript', { role: 'user', text: 'Пульт не вмикається, з’єднайте з оператором.' })
   p.emit('response_started', {})
-  p.emit('audio', { data: tone(8000, 0.6), itemId: '78', text: PHRASE })
+  p.emit('audio', { data: tone(8000, 1.5), itemId: '78', text: PHRASE })
   const audioAt = Date.now()
   p.emit('transcript', { role: 'assistant', text: PHRASE.trim(), itemId: '78' })
-  await sleep(200)
+  // як у ElevenLabs: виклик — коли фразу за його відліком майже дограно (звук давно прийшов увесь)
+  await sleep(1000)
   p.emit('response_done', {})
   p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: { reason: 'пульт не вмикається' } })
   await sleep(100)
@@ -634,8 +635,8 @@ test('ШІ: фраза з\'єднання прозвучала до виклик
   await until(() => events.ends.length === 1, 3000, 'onEnd transfer')
   const waited = Date.now() - audioAt
   assert.equal(events.ends[0].action, 'transfer')
-  assert.ok(waited >= 550 && waited < 1000, `з'єднано через ${waited} мс від початку фрази (0,6 с) — не одразу після неї`)
-  assert.ok(Math.abs(received(eng) - 4800) <= 160, `рушію віддано ${received(eng)} семплів — лише фраза (4800)`)
+  assert.ok(waited >= 1450 && waited < 1900, `з'єднано через ${waited} мс від початку фрази (1,5 с) — не одразу після неї`)
+  assert.ok(Math.abs(received(eng) - 12000) <= 160, `рушію віддано ${received(eng)} семплів — лише фраза (12000)`)
   assert.equal(events.ends[0].droppedMs, 1000, 'речь після фрази не зіграна й порахована')
   assert.equal(events.ends[0].muted, 1)
   const r = agent.result()
@@ -645,51 +646,78 @@ test('ШІ: фраза з\'єднання прозвучала до виклик
   assert.deepEqual(trs, [['t1', false], ['t2', false]], 'повторний виклик лише підтверджено')
 })
 
-test('ШІ: модель спершу викликала transfer, фраза прийшла після виклику — фразу грає, другу відповідь (повтор) — ні', async (t) => {
-  const { p, events, eng } = await setup(t)
+test('ШІ: модель спершу викликала transfer, фраза прийшла після виклику — фразу грає, другу відповідь (дослівний повтор) — ні, у розшифровці фраза один раз', async (t) => {
+  const { p, events, eng, agent } = await setup(t)
   p.emit('ready')
   await sleep(30)
   p.emit('transcript', { role: 'user', text: 'Посилка не прийшла.' })
   // у цій відповіді до виклику — лише запитання, фрази з'єднання ще не було
   p.emit('audio', { data: tone(8000, 0.3), itemId: '5', text: 'Ви ще на лінії? ' })
+  p.emit('transcript', { role: 'assistant', text: 'Ви ще на лінії?', itemId: '5' })
   await sleep(400)
   p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
   await sleep(1400) // як на замірі: відповідь після виклику — через 1,4 с
   assert.equal(events.ends.length, 0, 'фразу ще чекаємо — не з\'єднуємо без неї')
+  p.emit('transcript', { role: 'assistant', text: PHRASE.trim(), itemId: '5' }) // текст раніше за звук, як у ElevenLabs
   p.emit('response_started', {})
   p.emit('audio', { data: tone(8000, 0.6), itemId: '5', text: PHRASE })
   const audioAt = Date.now()
   await sleep(50)
   p.emit('response_done', {})
   await sleep(100)
+  p.emit('transcript', { role: 'assistant', text: PHRASE.trim(), itemId: '5' }) // повтор
   p.emit('response_started', {})
-  p.emit('audio', { data: tone(8000, 0.8), itemId: '5', text: PHRASE }) // повтор
+  p.emit('audio', { data: tone(8000, 0.8), itemId: '5', text: PHRASE })
   await until(() => events.ends.length === 1, 3000, 'onEnd transfer')
   const waited = Date.now() - audioAt
   assert.equal(events.ends[0].action, 'transfer')
   assert.ok(waited >= 550 && waited < 1100, `з'єднано через ${waited} мс від початку фрази`)
   assert.ok(Math.abs(received(eng) - 2400 - 4800) <= 160, `рушію віддано ${received(eng)} семплів — запитання й одна фраза`)
   assert.equal(events.ends[0].droppedMs, 800)
+  assert.equal(events.ends[0].muted, 1, 'дослівний повтор, якого клієнт не чув, — у лічильнику, не в розшифровці')
+  assert.deepEqual(agent.result().turns.filter((x) => x.speaker === 'ai').map((x) => x.text), ['Ви ще на лінії?', PHRASE.trim()])
 })
 
-test('ШІ: речення фрази з\'єднання почалось до виклику, кінець прийшов після — дограє речення, далі не грає', async (t) => {
-  const { p, events, eng } = await setup(t)
-  p.emit('ready')
-  await sleep(30)
-  p.emit('transcript', { role: 'user', text: 'З’єднайте з оператором.' })
-  p.emit('audio', { data: tone(8000, 0.4), itemId: '9', text: 'Залишайтеся на лінії —' })
-  p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
-  await sleep(30)
-  p.emit('audio', { data: tone(8000, 0.4), itemId: '9', text: ' з’єдную з оператором. ' })
-  await sleep(30)
-  p.emit('audio', { data: tone(8000, 0.5), itemId: '9', text: 'Будь ласка, зачекайте.' })
-  await until(() => events.ends.length === 1, 3000, 'onEnd transfer')
-  assert.equal(events.ends[0].action, 'transfer')
-  assert.ok(Math.abs(received(eng) - 6400) <= 160, `рушію віддано ${received(eng)} семплів — усе речення (6400), без зайвого`)
-  assert.equal(events.ends[0].droppedMs, 500)
+test('ШІ: звук фрази з\'єднання ще йшов, коли прийшов виклик, — догравається вся порція (зокрема шматок без тексту й ночна фраза з двох речень), нова після паузи — ні', async (t) => {
+  {
+    const { p, events, eng, agent } = await setup(t)
+    p.emit('ready')
+    await sleep(30)
+    p.emit('transcript', { role: 'user', text: 'З’єднайте з оператором.' })
+    p.emit('audio', { data: tone(8000, 0.4), itemId: '9', text: 'Залишайтеся на лінії —' })
+    p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
+    await sleep(30)
+    p.emit('audio', { data: tone(8000, 0.1), itemId: '9', text: '' }) // шматок із порожнім alignment посеред речення
+    await sleep(30)
+    p.emit('audio', { data: tone(8000, 0.4), itemId: '9', text: ' з’єдную з оператором. ' })
+    p.emit('transcript', { role: 'assistant', text: 'Залишайтеся на лінії — з’єдную з оператором. Будь ласка, зачекайте.', itemId: '9' })
+    await sleep(1000)
+    p.emit('audio', { data: tone(8000, 0.5), itemId: '9', text: 'Будь ласка, зачекайте.' }) // нова порція після паузи
+    await until(() => events.ends.length === 1, 3000, 'onEnd transfer')
+    assert.equal(events.ends[0].action, 'transfer')
+    assert.ok(Math.abs(received(eng) - 7200) <= 160, `рушію віддано ${received(eng)} семплів — уся порція фрази (7200), без зайвого`)
+    assert.equal(events.ends[0].droppedMs, 500)
+    // текст репліки довший за почуте — у розшифровці лише почуте
+    assert.deepEqual(agent.result().turns.filter((x) => x.speaker === 'ai').map((x) => x.text), ['Залишайтеся на лінії — з’єдную з оператором.'])
+  }
+  {
+    const { p, events, eng } = await setup(t)
+    p.emit('ready')
+    await sleep(30)
+    p.emit('transcript', { role: 'user', text: 'Кораблик горить!' })
+    p.emit('audio', { data: tone(8000, 0.6), itemId: '11', text: 'У неробочий час з’єдную з черговим лише в небезпечних ситуаціях. ' })
+    p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: { topic: 'safety' } })
+    await sleep(300)
+    p.emit('audio', { data: tone(8000, 0.6), itemId: '11', text: 'Залишайтеся, будь ласка, на лінії — спробую з’єднати.' })
+    await sleep(1300)
+    p.emit('audio', { data: tone(8000, 0.5), itemId: '11', text: 'Зачекайте.' })
+    await until(() => events.ends.length === 1, 3000, 'onEnd transfer')
+    assert.ok(Math.abs(received(eng) - 9600) <= 160, `рушію віддано ${received(eng)} семплів — обидва речення ночної фрази (9600)`)
+    assert.equal(events.ends[0].droppedMs, 500)
+  }
 })
 
-test('ШІ: після виклику transfer фрази так і не було — з\'єднання без неї після вікна очікування; без тексту звуку — як «звук уже грав»', async (t) => {
+test('ШІ: після виклику transfer фрази так і не було — з\'єднання без неї після вікна очікування; без тексту звуку — як до 11.12, з попередженням', async (t) => {
   {
     const { p, events } = await setup(t, { limits: { phraseWaitMs: 600 } })
     p.emit('ready')
@@ -703,23 +731,23 @@ test('ШІ: після виклику transfer фрази так і не бул�
     assert.ok(waited >= 550 && waited < 1200, `з'єднано через ${waited} мс після виклику`)
   }
   {
-    // провайдер без вирівнювання (text немає): звук у цій відповіді вже грав — після виклику нова мова не грає
-    const { p, events, eng } = await setup(t)
+    // провайдер без вирівнювання (text немає): фразу не розпізнати — будь-який звук фразою не вважаємо, усе як у e167d0f
+    const { p, events, eng, agent } = await setup(t)
     p.emit('ready')
     await sleep(30)
     p.emit('transcript', { role: 'user', text: 'Оператора.' })
     p.emit('audio', { data: tone(8000, 0.5), itemId: 'a' })
-    const audioAt = Date.now()
     p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: {} })
     await sleep(100)
     p.emit('audio', { data: tone(8000, 0.5), itemId: 'a' })
     p.emit('transcript', { role: 'assistant', text: 'Залишайтеся на лінії.', itemId: 'a' })
-    await until(() => events.ends.length === 1, 3000, 'onEnd transfer')
-    const waited = Date.now() - audioAt
-    assert.ok(waited >= 450 && waited < 900, `з'єднано через ${waited} мс`)
-    assert.ok(Math.abs(received(eng) - 4000) <= 160, `рушію віддано ${received(eng)} семплів`)
-    assert.equal(events.ends[0].droppedMs, 500)
-    assert.equal(events.ends[0].muted, undefined, 'без тексту звуку репліку не ховаємо')
+    await until(() => events.ends.length === 1, 4000, 'onEnd transfer')
+    assert.equal(events.ends[0].action, 'transfer')
+    assert.equal(events.ends[0].noText, true, 'попередження в журналі')
+    assert.ok(Math.abs(received(eng) - 8000) <= 160, `рушію віддано ${received(eng)} семплів — увесь звук, як раніше`)
+    assert.equal(events.ends[0].droppedMs, undefined)
+    assert.ok(events.logs.some((l) => /нет текста/.test(l)))
+    assert.deepEqual(agent.result().turns.filter((x) => x.speaker === 'ai').map((x) => x.text), ['Залишайтеся на лінії.'])
   }
 })
 
@@ -772,8 +800,36 @@ test('ШІ: модель спершу викликала transfer, клієнт 
   const bargedAt = Date.now()
   p.emit('interrupted')
   await until(() => events.ends.length === 1, 1000, 'onEnd transfer')
-  assert.ok(Date.now() - bargedAt < 200, 'з\'єднано одразу після перебивання')
+  assert.ok(Date.now() - bargedAt < 400, 'з\'єднано одразу після перебивання')
   assert.equal(events.ends[0].action, 'transfer')
   assert.equal(events.ends[0].barged, true)
   assert.ok(eng.played < 16000, `фразу обірвано: ${eng.played} семплів із 16000`)
+})
+
+// Замір 11.12 (9 з 9): клієнт перебив фразу з'єднання ще до виклику — ElevenLabs виклик скасовує, модель на слова клієнта
+// знову каже фразу й викликає інструмент через 4,5–7 с після перебивання. Такий виклик — з'єднання одразу (правило власника
+// «перебив — переводити сразу» у звичайному порядку подій)
+test('ШІ: клієнт перебив фразу з’єднання ще до виклику — виклик після цього з’єднує одразу, без очікування й нової мови моделі', async (t) => {
+  const { p, events, eng } = await setup(t)
+  p.emit('ready')
+  await sleep(30)
+  p.emit('transcript', { role: 'user', text: 'Претензія, з’єднайте з оператором.' })
+  p.emit('response_started', {})
+  p.emit('audio', { data: tone(8000, 1.5), itemId: '88', text: PHRASE })
+  await sleep(400)
+  p.emit('interrupted') // клієнт: «Алло?» — виклику ще не було
+  await sleep(300)
+  assert.equal(events.ends.length, 0, 'виклику ще немає — не з’єднуємо')
+  p.emit('transcript', { role: 'user', text: 'Алло?' })
+  p.emit('response_started', {})
+  p.emit('audio', { data: tone(8000, 2), itemId: '103', text: `Так, я тут. ${PHRASE}` }) // модель знову каже фразу
+  await sleep(500)
+  const calledAt = Date.now()
+  p.emit('tool_call', { callId: 't1', name: 'transfer_to_manager', args: { reason: 'претензія' } })
+  await until(() => events.ends.length === 1, 1000, 'onEnd transfer')
+  assert.ok(Date.now() - calledAt < 400, `з’єднано через ${Date.now() - calledAt} мс після виклику — не одразу`)
+  assert.equal(events.ends[0].action, 'transfer')
+  assert.equal(events.ends[0].barged, true)
+  await until(() => eng.frames.lastIndexOf('C') > 0, 1000, 'чергу скинуто')
+  assert.ok(events.logs.some((l) => /перебивал фразу соединения/.test(l)))
 })

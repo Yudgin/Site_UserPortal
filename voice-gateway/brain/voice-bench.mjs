@@ -15,7 +15,8 @@
 // transfer_to_manager чи end_call розмова скінчена: решту реплік клієнта не кажемо (res.closedBy).
 // --trace — події ElevenLabs по часу в res.trace (звук — розмір, event_id і вирівнювання за символами, якщо сервер його шле;
 // репліки, інструменти, перебивання, мовлення клієнта); --tail-ms N — після transfer_to_manager / end_call ще N мс тиші
-// клієнта (що модель скаже після виклику, поки шлюз догравав би фразу). Трасу програє через agent.mjs bench-replay.mjs.
+// клієнта (що модель скаже після виклику, поки шлюз догравав би фразу), а без них — N мс після відповіді на останню
+// репліку (чи прийде запізнілий виклик, чи модель піде по колу). Трасу програє через agent.mjs bench-replay.mjs.
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -93,7 +94,7 @@ async function main() {
       }
       const silence = Buffer.alloc(CHUNK)
       let phase = 'greeting'; let lastAudio = 0; let speakEnd = 0; let spanFirst = 0; let spanBytes = 0
-      let turn = -1; let answered = false; let toolWait = 0; let waitFrom = 0; let finalTool = null; let finalAt = 0
+      let turn = -1; let answered = false; let toolWait = 0; let waitFrom = 0; let finalTool = null; let finalAt = 0; let lastTailFrom = 0
       const cur = () => res.turns[turn]
       const send = (b) => ws.readyState === 1 && ws.send(JSON.stringify({ user_audio_chunk: b.toString('base64') }))
       const bg = setInterval(() => { if (phase !== 'speaking') send(silence) }, 100)
@@ -168,7 +169,12 @@ async function main() {
           for (let i = 0; i < items[turn].pcm.length; i += CHUNK) { send(items[turn].pcm.subarray(i, i + CHUNK)); await sleep(100) }
           speakEnd = Date.now(); spanFirst = 0; spanBytes = 0; phase = 'waiting'
           tr({ ev: 'client_said', turn })
-        } else if (replyOver && turn + 1 >= items.length) done()
+        } else if (replyOver && turn + 1 >= items.length) {
+          // --tail-ms: і без виклику ще стільки слухаємо (запізнілий виклик, коло «з'єдную» / «Ви ще на лінії?»)
+          if (!tailMs) done()
+          else if (!lastTailFrom) lastTailFrom = now
+          else if (now - lastTailFrom >= tailMs) done()
+        }
         else if (now - t0 > 30000 + 30000 * items.length) { res.err = res.err || 'timeout'; done() }
       }, 100)
     })
