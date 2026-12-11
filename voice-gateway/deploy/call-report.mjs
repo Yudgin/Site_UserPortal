@@ -44,9 +44,18 @@ if (e.ai) {
     if (s.end?.droppedMs || s.end?.muted) console.log(`    после фразы соединения не проиграно: ${((s.end.droppedMs || 0) / 1000).toFixed(1)} с звука, реплик ${s.end.muted || 0}`)
     // перебивание (agent.mjs): barged — фразу уже принятого перевода / прощание, bargedBefore — фразу до вызова инструмента
     const sec = (v) => `${(Number(v) / 1000).toFixed(1)} с`
-    if (s.end?.barged) console.log(`    клиент перебил ${s.end.action === 'transfer' ? 'фразу соединения после вызова — соединено' : 'прощание — разговор завершён'}${s.end.bargeMs != null ? ` через ${sec(s.end.bargeMs)}` : ''}`)
     const bb = s.end?.bargedBefore
-    if (bb) console.log(`    клиент перебил фразу соединения до вызова${bb.count > 1 ? ` (${bb.count} раза)` : ''}: ${bb.repeated ? 'модель повторила фразу, набор — после повтора' : 'модель фразу не повторила, по вызову соединено сразу'}; набор через ${sec(bb.ms)} после перебивания`)
+    if (s.end?.barged && !bb) console.log(`    клиент перебил ${s.end.action === 'transfer' ? 'фразу соединения после вызова — соединено' : 'прощание — разговор завершён'}${s.end.bargeMs != null ? ` через ${sec(s.end.bargeMs)}` : ''}`)
+    if (bb) {
+      // how (с 11.12 вечера): after_repeat | at_call | barged_again; раньше — repeated true/false
+      const how = bb.how || (bb.repeated ? 'after_repeat' : 'at_call')
+      const what = {
+        after_repeat: 'модель повторила фразу, набор — сразу после повтора',
+        at_call: 'по вызову соединено сразу, без новой речи модели',
+        barged_again: 'клиент перебил и повтор фразы после вызова — соединено сразу',
+      }[how] || how
+      console.log(`    клиент перебил фразу соединения до вызова${bb.count > 1 ? ` (${bb.count} раза)` : ''}: ${what}; набор через ${sec(bb.ms)} после первого перебивания`)
+    }
     if (s.end?.noText) console.log('    у звука модели нет текста (alignment) — фраза соединения не распознана, перевод как до 11.12')
     const xt = (s.toolCalls || []).filter((c) => c.name === 'transfer_to_manager')
     if (xt.length) console.log(`    transfer_to_manager: ${xt.map((c) => `${(c.at / 1000).toFixed(1)} с${c.ignored ? ` (${c.ignored})` : ''}`).join(', ')}; конец сессии ${s.end?.at != null ? `${(s.end.at / 1000).toFixed(1)} с` : '—'}`)
