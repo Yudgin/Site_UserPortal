@@ -12,7 +12,7 @@ import { loadConfig, parseBreaker, CLIENT_TRIAL_TEXTS, JOIN_PROMPT_TEXTS } from 
 import { ringbackWav, ensureRingback } from './storage.mjs'
 import { readWavInfo, isTelephonyWav } from './tts.mjs'
 import { summary, newModesLine, greetingLine } from './gateway.mjs'
-import { buildAiCallDoc, buildAiCallEvent, aiTalked, makeAiCallStore } from './aicalls.mjs'
+import { buildAiCallDoc, buildAiCallEvent, aiTalked, makeAiCallStore, clientSpoke } from './aicalls.mjs'
 import { saveAiTranscript, updateAiTranscript, pruneGatewayData } from './storage.mjs'
 import { toolConfig, agentBody, resolveRealtime, resolveKb, kbText, kbHash, KB_RAG } from './ai-setup-elevenlabs.mjs'
 
@@ -182,6 +182,9 @@ test('ElevenLabs: інструменти — client, з відповіддю л�
   assert.equal(c.tts.agent_output_audio_format, 'pcm_8000')
   assert.equal(c.agent.language, 'uk')
   assert.equal(c.agent.disable_first_message_interruptions, true)
+  // рішення власника 2026-12-12 (дзвінок 7055551370): привітання не перебивається, але сказане поверх нього розпізнається
+  assert.equal(c.turn.transcribe_on_disabled_interruptions, true)
+  assert.equal(c.turn.turn_timeout, 4)
   assert.ok(Object.values(c.agent.prompt.built_in_tools).every((x) => x === null))
   assert.ok(c.conversation.client_events.includes('client_tool_call') && c.conversation.client_events.includes('interruption'))
   assert.equal(a.platform_settings.auth.enable_auth, true)
@@ -737,6 +740,26 @@ test('тема перед з\'єднанням не губиться: підсу
   const { doc } = buildAiCallDoc({ entry, transcript: tr })
   assert.match(doc.summary.text, /^Суть: Просив з'єднати з оператором — Ремонт пульта, не вмикається\.\n/)
   assert.equal(buildAiCallEvent({ entry, transcript: { turns: [], note: null, transferReason: "Клієнт попросив з'єднати з оператором" }, callId: 'ai-2' }).summary.split(' Домовилися')[0], "Суть: Просив з'єднати з оператором, тему не назвав.")
+})
+
+// Рішення власника 2026-12-12 (дзвінок 7055551370): клієнт не сказав жодного слова, а підсумок писав «Домовилися: Менеджер
+// передзвонить» — уночі перезвін ставиться на початку дзвінка. Текст — дослівно затверджений
+test('підсумок дзвінка без жодного слова клієнта: «Клієнт нічого не сказав; передзвін поставлено автоматично»', () => {
+  assert.equal(summaryText({ note: null, callbackStored: true, clientSpoke: false }), 'Суть: Клієнт нічого не сказав; передзвін поставлено автоматично.\nДомовилися: Нічого.\nДалі: Передзвонити клієнту.')
+  assert.equal(summaryText({ note: null, callbackStored: false, clientSpoke: false }), 'Суть: Клієнт нічого не сказав.\nДомовилися: Нічого.\nДалі: немає')
+  // питання записане, з'єднано чи є тема з'єднання — клієнт говорив, підсумок як раніше
+  assert.match(summaryText({ note: { question: 'Де кораблик?', callback: true }, callbackStored: true, clientSpoke: false }), /^Суть: Де кораблик\?\nДомовилися: Менеджер передзвонить\./)
+  assert.match(summaryText({ note: null, transferred: true, clientSpoke: false }), /Домовилися: З'єднано з менеджером\./)
+  assert.match(summaryText({ note: null, callbackStored: true, transferReason: 'ремонт пульта', clientSpoke: false }), /^Суть: Просив з'єднати з оператором — ремонт пульта\./)
+  assert.equal(summaryText({ note: null, callbackStored: true }), 'Суть: Питання не записано.\nДомовилися: Менеджер передзвонить.\nДалі: Передзвонити клієнту.', 'без clientSpoke — як раніше')
+  // з розшифровки: «...» (тайм-аут тиші) — не слова
+  const silent = { turns: [{ speaker: 'ai', start: 1, end: 20, text: 'Вас вітає компанія Runferry! Зараз неробочий час.' }, { speaker: 'client', start: 12, end: 12, text: '...' }], note: null }
+  assert.equal(clientSpoke(silent), false)
+  assert.equal(clientSpoke({ turns: [{ speaker: 'client', text: 'Алло?' }] }), true)
+  const entry = { ...ENTRY, outcome: 'ai_client_hangup', callback: { managerKey: '906', stored: true } }
+  const ev = buildAiCallEvent({ entry, transcript: silent, callId: 'ai-7055551370' })
+  assert.equal(ev.summary, 'Суть: Клієнт нічого не сказав; передзвін поставлено автоматично. Домовилися: Нічого. Далі: Передзвонити клієнту.')
+  assert.match(buildAiCallDoc({ entry, transcript: silent }).doc.summary.text, /^Суть: Клієнт нічого не сказав; передзвін поставлено автоматично\.\n/)
 })
 
 test('база зарядки й правило співпраці — без змін (пункт 7 незалежної перевірки знято: правки бази дали з\'єднання без запитання)', () => {

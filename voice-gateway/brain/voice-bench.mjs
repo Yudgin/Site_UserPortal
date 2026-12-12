@@ -9,7 +9,8 @@
 // openRequest — за номером відкрита заявка (підказка гілки й відповідь get_request_status «є відкрита заявка»); або { "turns": ["…", { "text": "…", "bargeInMs": 1200 }] } — кілька
 // реплік; bargeInMs — клієнт перебиває: говорить через стільки мс після першого звуку відповіді, не чекаючи її кінця;
 // waitMs — клієнт мовчить стільки мс після кінця відповіді (шукає напис), потім говорить. { "silentMs": 16000 } замість
-// turns — клієнт мовчить усю розмову (коли й що ШІ перепитує — у розшифровці, time_in_call_secs). Тестового агента — окремим VG_DATA_DIR і
+// turns — клієнт мовчить усю розмову (коли й що ШІ перепитує — у розшифровці, time_in_call_secs). atMs — клієнт говорить у цю
+// мить від першого звуку привітання, поверх нього; kind 'after_hours' — підказка й перша фраза як уночі. Тестового агента — окремим VG_DATA_DIR і
 // VG_AI_EL_NAME через ai-setup-elevenlabs.mjs, щоб не займати місця робочого агента (у нього межа одночасних розмов).
 // Параметри інструментів (reason / topic у transfer_to_manager) — у toolArgs і details.toolParams. Як у шлюзі, після
 // transfer_to_manager чи end_call розмова скінчена: решту реплік клієнта не кажемо (res.closedBy).
@@ -53,9 +54,12 @@ async function main() {
   // Підказка й перша фраза — як у шлюзі вдень: «ШІ одразу», привітання компанії, оператор дозволений; номер не в базі або
   // (category openRequest) з відкритою заявкою — тоді й get_request_status відповідає «є відкрита заявка»
   const OPEN_SR = { id: 'bench', status: 'diagnostics', stage: 'diagnosed', onec: { number: '000123' }, createdAt: new Date(Date.now() - 5 * 86400000).toISOString() }
-  const sessionFor = (category = 'unknown') => {
+  // kind 'after_hours' — як уночі (дзвінок 7055551370): неробочий час, з'єднати не можна, передзвін уже поставлено
+  const sessionFor = (category = 'unknown', kind = 'first') => {
     const open = category === 'openRequest'
-    const session = { kind: 'first', v2: true, variant: open ? 'request' : 'nodata', category, transferAllowed: true, greeting: 'brand', callbackTo: 'group', afterHours: false }
+    const session = kind === 'after_hours'
+      ? { kind: 'after_hours', v2: true, variant: open ? 'request' : 'general', category, transferAllowed: false, greeting: 'brand', callbackTo: 'group', afterHours: true, callbackStored: true }
+      : { kind: 'first', v2: true, variant: open ? 'request' : 'nodata', category, transferAllowed: true, greeting: 'brand', callbackTo: 'group', afterHours: false }
     return {
       instructions: buildInstructions({ kb, ...session, hoursText: hoursText(config.workHours), statusDetail: config.aiStatusDetail, transferMode: config.aiFirstTransfer }),
       firstMessage: firstMessageFor({ ...session, intro: false }),
@@ -93,7 +97,7 @@ async function main() {
         return resolve(res)
       }
       const silence = Buffer.alloc(CHUNK)
-      let phase = 'greeting'; let lastAudio = 0; let speakEnd = 0; let spanFirst = 0; let spanBytes = 0
+      let phase = 'greeting'; let lastAudio = 0; let speakEnd = 0; let spanFirst = 0; let spanBytes = 0; let greetStart = 0
       let turn = -1; let answered = false; let toolWait = 0; let waitFrom = 0; let finalTool = null; let finalAt = 0; let lastTailFrom = 0
       const cur = () => res.turns[turn]
       const send = (b) => ws.readyState === 1 && ws.send(JSON.stringify({ user_audio_chunk: b.toString('base64') }))
@@ -124,6 +128,7 @@ async function main() {
         else if (m.type === 'audio') {
           lastAudio = Date.now(); toolWait = 0
           if (!spanFirst) spanFirst = Date.now()
+          if (!greetStart) greetStart = Date.now()
           spanBytes += Math.floor((m.audio_event?.audio_base_64 || '').length * 3 / 4)
           if (phase === 'waiting') { cur().ttfa = +((Date.now() - speakEnd) / 1000).toFixed(2); if (res.ttfa == null) res.ttfa = cur().ttfa; phase = 'reply' }
         } else if (m.type === 'agent_response' && turn >= 0) { const t = m.agent_response_event?.agent_response; res.agent.push(t); cur().agent.push(t); answered = true }
@@ -155,12 +160,14 @@ async function main() {
         const replyOver = phase === 'reply' && ((played(now) && now - Math.max(lastAudio, playEnd()) > (answered ? 2500 : 5000) && (!toolWait || now - toolWait > 12000)) || now - lastAudio > 30000)
         const next = items[turn + 1]
         const bargeIn = phase === 'reply' && next?.bargeInMs != null && spanFirst && now - spanFirst >= next.bargeInMs
+        // atMs: клієнт говорить у цю мить від першого звуку привітання — поверх нього (дзвінок 7055551370), не чекаючи кінця
+        const atDue = next?.atMs != null && greetStart && now - greetStart >= next.atMs && phase !== 'speaking'
         // waitMs: пауза клієнта рахується від першого кінця відповіді й не скидається, якщо ШІ тим часом заговорить
         if (next?.waitMs && (replyOver || (phase === 'greeting' && played(now))) && !waitFrom) waitFrom = now
         const waited = !next?.waitMs || (waitFrom && now - waitFrom >= next.waitMs)
         if (silentMs) { if (now - t0 > silentMs) done() }
         else if (finalTool && (tailMs ? now - finalAt >= tailMs : replyOver)) done() // шлюз закрив би сесію: з'єднує або кладе трубку
-        else if (!finalTool && ((phase === 'greeting' && played(now)) || ((replyOver || bargeIn) && turn + 1 < items.length)) && (waited || bargeIn)) {
+        else if (!finalTool && (atDue || (next?.atMs == null && ((phase === 'greeting' && played(now)) || ((replyOver || bargeIn) && turn + 1 < items.length)) && (waited || bargeIn)))) {
           waitFrom = 0
           turn += 1; answered = false
           res.turns.push({ heard: [], agent: [], tools: [], ttfa: null })
@@ -209,12 +216,12 @@ async function main() {
   for (const q of questions) {
     if (only && !only.has(q.id)) continue
     const specs = q.silentMs ? [] : (Array.isArray(q.turns) ? q.turns : [q.text]).map((t) => (typeof t === 'string' ? { text: t } : t))
-    const texts = q.silentMs ? [`[мовчить ${q.silentMs} мс]`] : specs.map((t) => `${t.waitMs ? `[мовчить ${t.waitMs} мс] ` : ''}${t.text}${t.bargeInMs != null ? ` [перебиває через ${t.bargeInMs} мс]` : ''}`)
+    const texts = q.silentMs ? [`[мовчить ${q.silentMs} мс]`] : specs.map((t) => `${t.atMs != null ? `[поверх привітання, ${t.atMs} мс] ` : ''}${t.waitMs ? `[мовчить ${t.waitMs} мс] ` : ''}${t.text}${t.bargeInMs != null ? ` [перебиває через ${t.bargeInMs} мс]` : ''}`)
     const items = []
-    for (const t of specs) items.push({ text: t.text, pcm: await utteranceAudio(t.text), bargeInMs: t.bargeInMs ?? null, waitMs: t.waitMs ?? 0 })
+    for (const t of specs) items.push({ text: t.text, pcm: await utteranceAudio(t.text), bargeInMs: t.bargeInMs ?? null, waitMs: t.waitMs ?? 0, atMs: t.atMs ?? null })
     for (let k = 0; k < repeat; k++) {
       const id = repeat > 1 ? `${q.id}#${k + 1}` : q.id
-      const r = await converse(items, q.silentMs || 0, sessionFor(q.category))
+      const r = await converse(items, q.silentMs || 0, sessionFor(q.category, q.kind))
       results.push({ label, id, category: q.category || 'unknown', question: texts.join(' → '), expect: q.expect || null, ...r })
       process.stdout.write(`${JSON.stringify({ label, id, ttfa: r.ttfa, heard: r.heard.join(' | '), tools: r.tools, toolArgs: r.toolArgs.filter((x) => x.name === 'transfer_to_manager'), closedBy: r.closedBy || null, agent: r.agent.join(' ').slice(0, 300), err: r.err })}\n`)
       await sleep(2000)
