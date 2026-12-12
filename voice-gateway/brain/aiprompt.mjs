@@ -584,7 +584,14 @@ export function transferGist(reason) {
 
 // Підсумок для документа дзвінка і передзвону: «Суть: / Домовилися: / Далі:» — як резюме конвеєра дзвінків.
 // transferReason — тема перед з'єднанням, коли питання не записане (transferGist)
-export function summaryText({ note = null, transferred = false, callbackStored = false, transferReason = null } = {}) {
+// clientSpoke false — клієнт не сказав жодного слова (лише тиша, «...»): «домовилися» було б неправдою, навіть якщо перезвін
+// стоїть — уночі шлюз ставить його на початку дзвінка (рішення власника 2026-12-12, дзвінок 7055551370; текст дослівно)
+export const NO_CLIENT_WORDS = 'Клієнт нічого не сказав'
+export function summaryText({ note = null, transferred = false, callbackStored = false, transferReason = null, clientSpoke = true } = {}) {
+  if (!clientSpoke && !note?.question && !transferred && !transferReason) {
+    const gist = callbackStored ? `${NO_CLIENT_WORDS}; передзвін поставлено автоматично.` : `${NO_CLIENT_WORDS}.`
+    return `Суть: ${gist}\nДомовилися: Нічого.\nДалі: ${callbackStored ? 'Передзвонити клієнту.' : 'немає'}`
+  }
   const gist = note?.question ? cleanAiNote(note).question : transferGist(transferReason) || 'Питання не записано.'
   const agreed = transferred
     ? "З'єднано з менеджером."

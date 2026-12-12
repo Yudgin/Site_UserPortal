@@ -33,6 +33,9 @@ export const wasTransferred = (entry) => /^(connected|bridged)/.test(entry?.outc
 // Перезвін справді чекає: записаний і не знятий, коли клієнта з'єднали (served → pendingRemoved)
 export const callbackPending = (entry) => !!entry?.callback?.stored && !(entry.pendingRemoved > 0)
 
+// Чи сказав клієнт бодай слово: репліки клієнта з літерами чи цифрами («...» — тайм-аут тиші ElevenLabs, не слова)
+export const clientSpoke = (transcript) => (transcript?.turns || []).some((t) => t.speaker === 'client' && /[\p{L}\p{N}]/u.test(String(t.text || '')))
+
 // Документ дзвінка з журнального запису шлюзу (entry) і розшифровки (entry.aiTranscript). Чиста функція — для тестів.
 export function buildAiCallDoc({ entry, transcript, sr = null, now = new Date() }) {
   transcript = cleanAiTranscript(transcript)
@@ -75,7 +78,7 @@ export function buildAiCallDoc({ entry, transcript, sr = null, now = new Date() 
         createdAt: nowIso,
       },
       summary: {
-        text: summaryText({ note, transferred, callbackStored, transferReason: transcript?.transferReason || null }),
+        text: summaryText({ note, transferred, callbackStored, transferReason: transcript?.transferReason || null, clientSpoke: clientSpoke(transcript) }),
         lang: 'uk',
         model: 'voice-gateway',
         createdAt: nowIso,
@@ -102,7 +105,7 @@ export function buildAiCallDoc({ entry, transcript, sr = null, now = new Date() 
 export function buildAiCallEvent({ entry, transcript, callId, sr = null, now = new Date() }) {
   transcript = cleanAiTranscript(transcript)
   const nowIso = now.toISOString()
-  const summary = summaryText({ note: transcript?.note || null, transferred: wasTransferred(entry), callbackStored: callbackPending(entry), transferReason: transcript?.transferReason || null }).replace(/\n/g, ' ')
+  const summary = summaryText({ note: transcript?.note || null, transferred: wasTransferred(entry), callbackStored: callbackPending(entry), transferReason: transcript?.transferReason || null, clientSpoke: clientSpoke(transcript) }).replace(/\n/g, ' ')
   return {
     callId,
     sourceCallId: entry.gcid || null,

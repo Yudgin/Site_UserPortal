@@ -98,7 +98,9 @@ export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLim
       agent: {
         first_message: '', // на кожен дзвінок — переозначення (aiprompt.mjs FIRST_MESSAGES)
         language: 'uk',
-        disable_first_message_interruptions: true, // повідомлення «це ШІ, розмова записується» звучить до кінця
+        // привітання звучить до кінця (було — щоб «це ШІ, розмова записується» дослухали); сказане клієнтом поверх нього
+        // розпізнається й модель відповідає після привітання — turn.transcribe_on_disabled_interruptions нижче
+        disable_first_message_interruptions: true,
         prompt: {
           prompt: buildInstructions({ kind: 'busy' }), // на кожен дзвінок — переозначення
           llm,
@@ -118,7 +120,9 @@ export function agentBody({ llm, voiceId, toolIds, retentionDays, concurrencyLim
       tts: { model_id: 'eleven_v4_turbo', voice_id: voiceId, agent_output_audio_format: FORMAT, stability: 0.5, speed: 1.0, similarity_boost: 0.8 },
       // turn_timeout 4 (було 7; рішення власника 2026-12-02): 3 з 5 клієнтів мовчали після привітання ~12 с — «Ви ще на лінії?»
       // раніше. Діє й посеред розмови (клієнт шукає напис на етикетці — перепитає вже через 4 с)
-      turn: { turn_timeout: 4, turn_eagerness: 'normal', silence_end_call_timeout: -1 },
+      // transcribe_on_disabled_interruptions — рішення власника 2026-12-12 (дзвінок 7055551370: клієнт двічі говорив поверх
+      // нічного привітання ~20 с, агент не розпізнав нічого, клієнт поклав): речь під час привітання розпізнаємо
+      turn: { turn_timeout: 4, turn_eagerness: 'normal', silence_end_call_timeout: -1, transcribe_on_disabled_interruptions: true },
       // null — звичайний ланцюжок (asr → llm → tts вище); інакше ElevenLabs веде розмову своєю моделлю «мова в мову»
       realtime_model: realtimeModel || null,
       conversation: {
